@@ -58,8 +58,10 @@ three distinct component kinds (route, endpoint, migration, webhook, worker,
 test, flag). Similar settled tasks appear in `neighbours`; their evidence is
 temporary, and the local hashed-token memory never federates.
 
-When the plan shows `shape_source: jev`, the optional Jev classifier set the shape
-(and `tier_source: jev` the tier); override with `--shape/--tier` if it is plainly wrong.
+When enabled with `jev = true` under `[classify]` in `~/.config/route/config.toml`
+or `ROUTE_JEV=1`, Jev classification sends open task text to an outside service.
+It never runs for private or sensitive tasks. Use `--no-jev` to skip it once.
+`shape_source: jev` and `tier_source: jev` show which estimates came from Jev.
 
 Codex runs in a `workspace-write` sandbox with the network off, local sockets
 included, so a job whose tests open a port fails there. Pass `--allow-network` to
@@ -74,15 +76,18 @@ path, and the plan records `data_class_override`. Only use it when the data real
 
 Rules that still apply in auto mode:
 
-- Vetoes are hard gates. If a veto fires (needs this conversation's context,
-  cross-repo orchestration, private data, no clear acceptance check, user
-  pinned a pool), the task stays with the current host unless the user explicitly
-  pinned another pool — auto mode never overrides a veto. `--sensitive` keeps
-  the current host and local arms, excludes other remote providers, and prefers
-  local arms; if no eligible arm survives, `/auto` fails loudly rather than
-  falling back to a remote pool.
-- Quota-critical arms are removed before the bandit chooses. If no arm survives,
-  open tasks stay with the current host; sensitive tasks fail as described above.
+- `--pool` cannot pin another remote provider with `--private`, `--sensitive`,
+  a path listed in `sensitive.toml`, or explicit `--needs-context`. This also
+  applies to swarm and /ultra unit pins. A refusal exits 2 before dispatch,
+  with no fallback or impression. Pin the host or a local pool instead.
+- A remote pin beats a private-content guess alone and can spend critical
+  quota. Each produces a warning on stderr and a marker in `why`
+  (`+pin-over-private-cue` or `+pin-at-critical`). Other inferred cues still
+  yield to a pin. Host and local pins are unchanged.
+- Without a pin, context, cross-repo, private and acceptance vetoes keep the
+  task on the host. Sensitive tasks prefer local arms and exclude other remote
+  providers. Critical quota removes an arm before selection. If none survive,
+  open tasks stay on the host and sensitive tasks fail.
 - Failed verification escalates at most one hop, to the next-stronger eligible
   arm, and records a negative outcome for the arm it leaves.
 - `/auto` never triggers paid provisioning — no spinning up rented GPUs.
@@ -129,8 +134,9 @@ command; when they name a model for the swarm, pass `--pool`. An explicit
 override beats detection, including quota caps on the hint. The manifest has
 `name`, `repo` (default `.`), `base` (default `HEAD`), `shared`, and `units`.
 Each unit needs a unique lowercase alphanumeric/hyphen `id` (1–32 characters,
-not `hub`), `task`, and `check`; `shape`, `tier`, `pool` and `sensitive` are
-optional. A unit's pool/sensitivity overrides the swarm flags.
+not `hub`), `task`, and `check`. A unit may supply `shape`, `tier` and a `pool`
+that overrides the swarm pool. The manifest or a unit may set `private`,
+`sensitive` and `needs_context`. A unit cannot clear a run's remote restriction.
 
 ```bash
 auto swarm manifest.json --host codex --plan-only

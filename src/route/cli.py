@@ -33,7 +33,7 @@ from .benchmark import (
     seed_priors,
 )
 from .complexity import TIERS, estimate_complexity, is_long_horizon
-from .eligibility import GateResult, SensitiveRoutingError, fetch_quota, gate
+from .eligibility import GateResult, PlanningError, SensitiveRoutingError, fetch_quota, gate, is_remote
 from .federate import (
     FederationState,
     aggregate,
@@ -86,12 +86,6 @@ class PlanContext:
     router: Router
 
 
-class PlanningError(ValueError):
-    def __init__(self, message: str, exit_code: int = 1):
-        super().__init__(message)
-        self.exit_code = exit_code
-
-
 def plan_task(text: str, opts: argparse.Namespace, *, quota=None, exclude=(),
               record: bool = True) -> tuple[dict, PlanContext]:
     """Plan without dispatching; record=False leaves routing state untouched."""
@@ -123,32 +117,33 @@ def plan_task(text: str, opts: argparse.Namespace, *, quota=None, exclude=(),
     open_data = getattr(args, "open_data", False)
     if open_data and (args.sensitive or args.private):
         raise PlanningError("--open contradicts --sensitive/--private: pick one", 2)
-    sensitive = detect_sensitive(text, flag=args.sensitive)
-    if open_data and sensitive:
+    marked_sensitive = detect_sensitive(text, flag=args.sensitive)
+    # A unit can opt out of swarm sensitivity only when pinned to the host or a local arm.
+    if getattr(args, "run_sensitive", False) and (args.pool not in pools or is_remote(args.pool, pools, host)):
+        marked_sensitive = True
+    if open_data and marked_sensitive:
         # sensitive.toml is the user's own explicit config: it outranks a per-task flag.
         raise PlanningError("--open cannot override a path listed in sensitive.toml; "
                             "edit that file if the path is no longer sensitive", 2)
-    # The content regex is a one-way safety net: it may only ever move a task
-    # toward MORE caution, never less. If it thinks this might be private, the
-    # safest destination is the machine the data cannot leave — not Claude,
-    # which is also a remote service. Treating a regex hit as `sensitive`
-    # unifies both paths on local-preferred instead of leaving the
-    # auto-detected case (the one users actually hit) with the worse outcome.
-    #
-    # It is never the reverse: the regex NOT firing proves nothing, which is why
-    # detect_sensitive stays explicit-only.
-    #
-    # --open is the explicit way out of a false positive (e.g. "no customer data"
-    # trips the regex): the user declares the data public. It overrides only this
-    # keyword guess, never an explicit signal, and the plan records that it fired.
-    auto_sensitive = False
-    safety_net_overridden = False
-    if not sensitive and probably_private(text):
-        if open_data:
-            safety_net_overridden = True
-        else:
-            sensitive = True
-            auto_sensitive = True
+    # Keep the regex guess separate from a flag or sensitive.toml. A pin can
+    # override the guess for routing, but only --open clears it for Jev and networking.
+    private_cue = not marked_sensitive and probably_private(text)
+    safety_net_overridden = open_data and private_cue
+    auto_sensitive = not open_data and private_cue
+    sensitive = marked_sensitive or auto_sensitive
+
+    def apply_gate(shape: str) -> GateResult:
+        try:
+            return gate(text, shape, pools, quota=quota, pool_pin=args.pool, private=args.private,
+                        sensitive=marked_sensitive, private_cue=auto_sensitive, no_acceptance=args.no_acceptance,
+                        needs_context=args.needs_context, cross_repo=args.cross_repo, host=host, open_data=open_data)
+        except PlanningError:
+            raise
+        except (SensitiveRoutingError, ValueError) as exc:
+            raise PlanningError(str(exc)) from exc
+
+    # A pin is shape-independent. Refuse unsafe ones before sending anything to Jev.
+    result = apply_gate(classification.shape) if args.pool else None
     if getattr(args, "allow_network", False) and sensitive:
         raise PlanningError("--allow-network cannot be combined with a sensitive task", 2)
 
@@ -169,25 +164,8 @@ def plan_task(text: str, opts: argparse.Namespace, *, quota=None, exclude=(),
     else:
         tier, tier_source = estimate_complexity(text), "estimate"
 
-    try:
-        result = gate(
-            text,
-            shape,
-            pools,
-            quota=quota,
-            pool_pin=args.pool,
-            private=args.private,
-            sensitive=sensitive,
-            no_acceptance=args.no_acceptance,
-            needs_context=args.needs_context,
-            cross_repo=args.cross_repo,
-            host=host,
-            open_data=open_data,
-        )
-    except (SensitiveRoutingError, ValueError) as exc:
-        # Fail loudly — never silently fall back to a remote arm.
-        raise PlanningError(str(exc)) from exc
-
+    if result is None:
+        result = apply_gate(shape)
     survivors = [arm for arm in result.eligible if arm not in exclude]
     if survivors:
         result.eligible = survivors
@@ -201,6 +179,9 @@ def plan_task(text: str, opts: argparse.Namespace, *, quota=None, exclude=(),
     if result.veto is not None:
         chosen = result.veto.target
         why = f"veto:{result.veto.name}"
+        for marker, warning in result.pin_warnings.items():
+            print(f"route: warning: {warning}", file=sys.stderr)
+            why += f"+{marker}"
     else:
         # Sensitive work PREFERS local arms over claude: free, private, and
         # the data physically never leaves the machine.
@@ -820,6 +801,8 @@ def cmd_ultra(args: argparse.Namespace) -> int:
         raise ValueError("--research and --team cannot be combined: one question, one mode")
     if args.pin and (args.research is not None or args.team is not None):
         raise ValueError("--pool pins a build run; --research and --team choose their own analysts")
+    if (args.private or args.sensitive or args.needs_context) and (args.research is not None or args.team is not None):
+        raise ValueError("--private, --sensitive and --needs-context apply only to ultra builds")
     if args.research is not None:
         from .ultra_research import run_research
 
@@ -847,7 +830,8 @@ def cmd_ultra(args: argparse.Namespace) -> int:
                      context=args.context, session=args.session,
                      max_units=args.max_units, max_parallel=args.max_parallel, plan_only=args.plan_only,
                      allow_lower=args.allow_lower, json_out=args.json_out, host=args.host,
-                     pin=tuple(args.pin))
+                     pin=tuple(args.pin), private=args.private, sensitive=args.sensitive,
+                     needs_context=args.needs_context)
 
 
 def _parser(prog: str) -> argparse.ArgumentParser:
@@ -883,7 +867,7 @@ def _parser(prog: str) -> argparse.ArgumentParser:
     swarm.add_argument("--unit-timeout", type=_positive_int, default=3600, metavar="S")
     swarm.add_argument("--check-timeout", type=_positive_int, default=600, metavar="S")
     swarm.add_argument("--allow-network", action="store_true", help="codex only; refused with sensitive units")
-    swarm.add_argument("--sensitive", action="store_true")
+    _add_safety_flags(swarm)
     swarm.add_argument("--no-quota", action="store_true")
     swarm_log = sub.add_parser("swarm-log", help="read a swarm's hub channel log")
     swarm_log.add_argument("swarm_id")
@@ -957,6 +941,7 @@ def _parser(prog: str) -> argparse.ArgumentParser:
     u.add_argument("--max-parts", type=_positive_int, default=6, metavar="N",
                    help="--research: at most this many sub-questions")
     u.add_argument("--max-parallel", type=_positive_int, default=6, metavar="N")
+    _add_safety_flags(u)
     u.add_argument("--pool", dest="pin", action="append", default=[], metavar="ARM",
                    help="pin the planner, workers, fixers and integrator to this pool (repeatable, e.g. "
                         "--pool claude-work); reviewers still come from another model family, and a run "
@@ -1010,6 +995,12 @@ def _parser(prog: str) -> argparse.ArgumentParser:
     return p
 
 
+def _add_safety_flags(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--private", action="store_true", help="veto: data must not leave the machine")
+    p.add_argument("--sensitive", action="store_true", help="keep work on the host or local pools")
+    p.add_argument("--needs-context", action="store_true", help="veto: needs this conversation")
+
+
 def _add_task_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("task", nargs="*")
     p.add_argument("--host", choices=["claude", "codex"],
@@ -1019,9 +1010,7 @@ def _add_task_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--pool", help="pin a pool explicitly — beats inference")
     p.add_argument("--shape", choices=SHAPES, help="override shape classification")
     p.add_argument("--tier", choices=TIERS, help="override complexity tier")
-    p.add_argument("--private", action="store_true", help="veto: data must not leave the machine")
-    p.add_argument("--sensitive", action="store_true",
-                   help="dataClass sensitive: veto remote pools (codex/kimi/free/deepseek), prefer local")
+    _add_safety_flags(p)
     p.add_argument("--allow-network", action="store_true",
                    help="codex only, this run only: let the sandbox use the network, including local "
                         "test sockets (workspace-write has it off). Refused with --sensitive")
@@ -1029,7 +1018,6 @@ def _add_task_flags(p: argparse.ArgumentParser) -> None:
                    help="declare the task's data public: overrides the content safety net (a keyword guess), "
                         "never --sensitive, --private or a sensitive.toml path; recorded in the plan")
     p.add_argument("--no-acceptance", action="store_true", help="veto: no clear acceptance check")
-    p.add_argument("--needs-context", action="store_true", help="veto: needs this conversation")
     p.add_argument("--context", choices=CONTEXT_LEVELS, default="brief",
                    help="what a delegate gets beyond the task text: brief (nothing, default), digest "
                         "(this conversation minus tool output, ~2-10%% of it) or fork (the whole session, "

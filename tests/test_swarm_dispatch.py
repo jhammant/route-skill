@@ -611,6 +611,45 @@ def test_unit_sensitivity_overrides_swarm_and_refuses_network(repo, tmp_path, of
         assert not state_dir().exists()
 
 
+@pytest.mark.parametrize("flags,fields,unit_fields,flag", [
+    (["--sensitive"], {}, {"pool": "kimi", "sensitive": False}, "--sensitive"),
+    (["--private", "--pool", "kimi"], {}, {}, "--private"),
+    ([], {"sensitive": True}, {"pool": "kimi"}, "--sensitive"),
+    ([], {}, {"pool": "kimi", "sensitive": True}, "--sensitive"),
+    ([], {}, {"pool": "kimi", "private": True}, "--private"),
+    (["--needs-context"], {}, {"pool": "kimi"}, "--needs-context"),
+])
+def test_unsafe_unit_pin_refuses_whole_swarm(repo, tmp_path, offline, capsys, flags, fields, unit_fields, flag):
+    # Arrange: even the safe first unit must not launch or record an impression.
+    fake, _ = offline
+    path = manifest_file(repo, tmp_path, [unit("one", pool="codex"), unit("two", **unit_fields)], **fields)
+
+    # Act
+    code = run(path, *flags)
+
+    # Assert
+    err = capsys.readouterr().err
+    assert code == 2 and "kimi" in err and flag in err
+    assert not fake.agents and not state_dir().exists()
+
+
+@pytest.mark.parametrize("quota,extra", [({}, ""), ({"kimi": "critical"}, "+pin-at-critical")])
+def test_swarm_keeps_pin_markers_on_reuse(repo, tmp_path, offline, capsys, monkeypatch, quota, extra):
+    # Arrange
+    fake, _ = offline
+    monkeypatch.setattr(cli, "fetch_quota", lambda: quota)
+    workers = [dict(unit(name, pool="kimi"), task="Use no customer data") for name in ("one", "two")]
+    path = manifest_file(repo, tmp_path, workers)
+
+    # Act
+    code = cli.main_auto(["swarm", str(path), "--host", "codex", "--no-amail"])
+
+    # Assert
+    assert code == 0 and len(fake.agents) == 2
+    assert capsys.readouterr().err.count("private") == 2
+    assert [row["why"] for row in Stats().decisions()] == [f"veto:user-pin+pin-over-private-cue{extra}"] * 2
+
+
 def test_check_is_authoritative_even_after_nonzero_agent_exit(repo, tmp_path, offline):
     # Arrange
     fake, _ = offline

@@ -55,10 +55,11 @@ class Plan:
     shared: str
     goal_check: str
     units: list[Unit]
+    safety: dict[str, bool] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return {"name": self.name, "shared": self.shared, "goal_check": self.goal_check,
-                "units": [unit.to_dict() for unit in self.units]}
+                "units": [unit.to_dict() for unit in self.units], **self.safety}
 
 
 def planner_prompt(goal: str, *, repo: str | Path, base: str, max_units: int, context_note: str = "") -> str:
@@ -167,9 +168,17 @@ def parse_plan(text: str) -> Plan:
     units = raw.get("units")
     if not isinstance(units, list):
         raise PlanError("plan 'units' must be a list")
-    return Plan(name=_string(raw, "name", "plan"), shared=_string(raw, "shared", "plan", default=""),
+    plan = Plan(name=_string(raw, "name", "plan"), shared=_string(raw, "shared", "plan", default=""),
                 goal_check=_string(raw, "goal_check", "plan"),
                 units=[_unit_from(unit, index) for index, unit in enumerate(units)])
+    # Units can merge and share a reviewer or integrator. Keep any protection across the build.
+    for item in [raw, *units]:
+        for key in ("private", "sensitive", "needs_context"):
+            if key in item and not isinstance(item[key], bool):
+                raise PlanError(f"{key} must be boolean")
+            if item.get(key):
+                plan.safety[key] = True
+    return plan
 
 
 def _touch_problem(path: str) -> str | None:
@@ -302,7 +311,7 @@ def merge_overlaps(plan: Plan) -> Plan:
             unit = _merge_group(group, taken - {u.id for u in group})
             taken.add(unit.id)
             merged.append(unit)
-    return Plan(name=plan.name, shared=plan.shared, goal_check=plan.goal_check, units=merged)
+    return Plan(name=plan.name, shared=plan.shared, goal_check=plan.goal_check, units=merged, safety=plan.safety)
 
 
 def to_manifest(plan: Plan, *, repo: str | Path, base: str, swarm_id: str, arms: dict[str, str]) -> dict:
@@ -325,4 +334,4 @@ def to_manifest(plan: Plan, *, repo: str | Path, base: str, swarm_id: str, arms:
     # Every check here was written by a model: the swarm must run them through
     # ultra_safety (no shell, no credentials), as ultra does for every other command.
     return {"name": plan.name, "repo": str(repo), "base": base, "shared": plan.shared,
-            "swarm_id": swarm_id, "safe_checks": True, "units": units}
+            "swarm_id": swarm_id, "safe_checks": True, "units": units, **plan.safety}

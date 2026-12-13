@@ -70,14 +70,20 @@ Then:
 - `shape_confidence: low` with a `suggest`: the classifier wasn't sure. Re-run
   with the suggested `--shape/--tier`, or `--llm-shape`, before dispatching.
   `shape_source: jev` / `tier_source: jev` mean the optional Jev classifier set them
-  (on with `ROUTE_JEV=1` or `[classify] jev = true` in config.toml; `--no-jev` skips it once).
+  (`--no-jev` skips it once).
   Feature builds floor at `moderate`, or `hard` with three distinct component
   kinds (route, endpoint, migration, webhook, worker, test, flag).
 - `removed_by_cost`: paid arms (deepseek) are only eligible when no included,
   free or local arm survives. That's a hard rule, not a sampling preference.
 
-Overrides: `--pool <name>` pins a pool (explicit beats inferred); `--private`,
-`--no-acceptance`, `--needs-context`, `--cross-repo` force the matching veto.
+`--pool <name>` beats inference, `--no-acceptance` and `--cross-repo`.
+Pinning another remote provider with `--private`, `--sensitive`, a configured
+sensitive path or explicit `--needs-context` exits 2 without dispatch,
+fallback or an impression. Pin the host or a local pool instead. This also
+applies to swarm and /ultra unit pins. A remote pin over a private-content
+guess alone or at critical quota still runs, with a warning on stderr and
+`+pin-over-private-cue` or `+pin-at-critical` in `why`.
+
 `--sensitive` sets the dataClass to `sensitive`: remote providers other than the
 current host are vetoed at the eligibility stage, including `deepseek` and
 `free`. The host and local arms survive, and local is PREFERRED — sensitive
@@ -101,19 +107,21 @@ tiers at £0/month, rate-limited and REMOTE. It takes `batch:*` work plus
 `coding:test`/`coding:review` only, and is eligible only while the proxy's
 `/healthz` answers. Several free tiers train on submitted prompts, so
 sensitive data is excluded from `free` before quota or the bandit are
-consulted, subject to the explicit pin policy above. Content matching also
-escalates potentially private tasks to sensitive, preferring local arms.
-Explicit `--private` pins to the current host. Neither replaces the caller's
-explicit sensitivity signal: when in doubt, mark `--sensitive`. When the safety
+consulted. Without a pin, content matching escalates potentially private tasks
+to sensitive, preferring local arms, and `--private` keeps work on the host.
+When in doubt, mark the task `--sensitive`. When the safety
 net misfires on public work (for example a brief saying "no customer data"),
 pass `--open` to declare the data public. It overrides only the keyword guess,
 never `--sensitive`, `--private` or a `sensitive.toml` path, and the plan
 records `data_class_override`.
 
-Privacy: classification reads the task locally; delegation sends it to the
-selected arm. Raw task text never persists in task memory. Federation exports
-shapes, model identities and counts, never task text, hashes, file paths or
-repo names. `route federate export` previews that payload and shares nothing.
+Classification uses local rules by default. Setting `jev = true` under
+`[classify]` in `~/.config/route/config.toml` or setting `ROUTE_JEV=1` enables
+Jev classification. It sends open task text to an outside service and never
+runs for private or sensitive tasks. Delegation sends the task to the selected
+arm. Raw task text never persists in task memory. Federation exports shapes,
+model identities and counts, never task text, hashes, file paths or repo
+names. `route federate export` previews that payload and shares nothing.
 
 ## A second Claude subscription, and handoff context
 
@@ -155,8 +163,9 @@ command; when they name a model for the swarm, pass `--pool`. An explicit
 override beats detection, including quota caps on the hint. The manifest has
 `name`, `repo` (default `.`), `base` (default `HEAD`), `shared`, and `units`.
 Each unit needs a unique lowercase alphanumeric/hyphen `id` (1–32 characters,
-not `hub`), `task`, and `check`; `shape`, `tier`, `pool` and `sensitive` are
-optional. A unit's pool/sensitivity overrides the swarm flags.
+not `hub`), `task`, and `check`. A unit may supply `shape`, `tier` and a `pool`
+that overrides the swarm pool. The manifest or a unit may set `private`,
+`sensitive` and `needs_context`. A unit cannot clear a run's remote restriction.
 
 ```bash
 route swarm manifest.json --host codex --plan-only

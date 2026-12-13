@@ -56,7 +56,7 @@ from .digest import CONTEXT_LEVELS, DEFAULT_MAX_CHARS, find_transcript, build_di
 from .eligibility import fetch_usage, probably_private, quota_keys, quota_provider, quotamax_available
 from .sensitive import detect_sensitive
 from .shapes import SHAPES, ShapeClassification, classify_with_confidence
-from . import caps, jevclass, roster
+from . import best, caps, jevclass, roster
 from .ship import RunResult, ShipAbort, build_pr_body, ship
 from .stats import report_quota, Decision, Stats, report_cells, report_throughput
 from .storage import JsonStorage, state_dir, state_lock
@@ -814,6 +814,16 @@ def cmd_digest(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_best(args: argparse.Namespace) -> int:
+    result = best.recommend(
+        best.ROLE_NAMES[args.role], load_pools(), fetch_quota(cache_result=False),
+        host=args.host, exclude_family=args.exclude_family, pin=args.pool,
+        sensitive=detect_sensitive(Path.cwd(), flag=args.sensitive),
+        host_only=args.private or args.needs_context,
+    )
+    return best.display(result, args.json)
+
+
 def cmd_caps(args: argparse.Namespace) -> int:
     """``route caps``: the usage caps models have reported and that have not reset; ``--clear`` forgets them."""
     from . import caps
@@ -941,6 +951,15 @@ def _parser(prog: str) -> argparse.ArgumentParser:
     roster_parser.add_argument("action", nargs="?", choices=("refresh", "hold", "apply"))
     roster_parser.add_argument("--json", action="store_true")
     roster_parser.set_defaults(func=lambda args: roster.command(args.action, args.json))
+
+    b = sub.add_parser("best", help="show the strongest eligible arm for a role without dispatching")
+    b.add_argument("role", choices=best.ROLE_NAMES)
+    b.add_argument("--json", action="store_true")
+    b.add_argument("--exclude-family", default="", metavar="F", help="exclude the author's model family")
+    b.add_argument("--host", choices=["claude", "codex"], default=os.environ.get("ROUTE_HOST", "claude"))
+    b.add_argument("--pool", help="restrict the choice to this pool without bypassing gates")
+    _add_safety_flags(b)
+    b.set_defaults(func=cmd_best)
 
     s = sub.add_parser("stats")
     s.add_argument("--arm")
@@ -1173,7 +1192,7 @@ def _ttl_arg(text: str) -> int:
 
 
 _SUBCOMMANDS = {"task", "stats", "outcome", "settle", "repair", "reseed", "federate", "benchmark", "ship",
-                "swarm", "swarm-log", "swarms", "digest", "ultra", "caps", "roster"}
+                "swarm", "swarm-log", "swarms", "digest", "ultra", "caps", "roster", "best"}
 
 
 def _run(argv: list[str] | None, *, auto: bool) -> int:

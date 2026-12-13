@@ -200,6 +200,29 @@ recorded as `default`. These flags describe a run and do not change it.
 
 ## Roster
 
+Use `route best` to choose a planner, builder or reviewer without dispatching
+or updating the roster. In Codex, pass `--host codex`. The default host is
+`ROUTE_HOST` or Claude.
+
+```bash
+route best plan
+route best review --exclude-family openai
+route best long --json
+```
+
+Use a full roster role name or `plan`, `long`, `code`, `review`, `write` or
+`research`. The command checks the active order, current model pins, quota,
+caps and readiness. Pace breaks ties. Without an active roster it uses model
+tiers and manual ranks. It shows the winner, runner-up and dispatch command.
+Replace `<brief>` with a self-contained task. Exit 3 means no arm qualified.
+
+Pass any `--pool`, `--sensitive`, `--private` or `--needs-context` constraints
+when asking. A pin narrows the candidates and cannot override these checks.
+Since there is no brief yet, the path check uses the current directory.
+For planning, review and long builds, a different family leading the host by
+at least five blend points gets a handover suggestion. For a long build,
+the suggestion covers the whole session.
+
 `route roster` shows the order for planning, long-horizon coding, single-shot
 coding, review, writing and research. Add `--json` for the evidence behind
 each arm and any pending proposal. Implementation, refactoring, debugging

@@ -38,6 +38,17 @@ description: Run a goal as your own ultracode with `route ultra`. It plans the g
 It never merges into the base branch or main, and never pushes. Merging is the
 user's call.
 
+## Conductor
+
+The starting session keeps Jon's intent, the conversation, permissions and
+the final word to Jon. Choose planning, building and review separately.
+Before planning a hard build, run `route best plan`. Before judging delegated
+work, run `route best review --exclude-family <author's family>` (for example,
+`openai` for Codex). In Codex, add `--host codex` to each command.
+Hand the job to the winner with a self-contained brief and acceptance checks.
+If it says `stay here`, do that job here. For long builds, check `route best long`
+for a suggestion to move the whole job to another session.
+
 ## Host and executable
 
 As with /route, resolve the installed package executable

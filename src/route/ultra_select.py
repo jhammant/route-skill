@@ -48,12 +48,18 @@ def model_label(pool: Pool) -> str:
 
 def surplus_adjustment(arm: str, pools: dict[str, Pool], quota: dict[str, str]) -> float:
     """The router's signed weekly-pace adjustment, so ultra spends the same account it would."""
-    return weekly_adjustment(quota_keys(arm, pools), quota, _pace_coefficient(quota))
+    return weekly_adjustment(quota_keys(arm, pools), quota, pace_coefficient(quota))
 
 
-def _pace_coefficient(quota: dict[str, str]) -> float:
+def pace_coefficient(quota: dict[str, str]) -> float:
     """Keep the old order without weekly data, without reading config.toml."""
     return load_surplus_k() if getattr(quota, "pace", None) or getattr(quota, "weekly", None) else 0.0
+
+
+def pace_key(keys: list[str], quota: dict[str, str], k: float, low: bool) -> tuple[bool, float, bool]:
+    """Order peers by weekly pace, putting unpaced low-headroom arms last."""
+    paced = k > 0 and any(key in getattr(quota, "pace", {}) for key in keys)
+    return low and not paced, -weekly_adjustment(keys, quota, k), low
 
 
 def candidates(
@@ -72,7 +78,7 @@ def candidates(
     Among peers, a live pace reading can recommend spending even a low pool
     just before reset. Without one, low headroom still beats a local projection.
     """
-    k = _pace_coefficient(quota)
+    k = pace_coefficient(quota)
     ranks = active_ranks(role, pools)
     ranked = []
     for arm, pool in pools.items():
@@ -91,10 +97,7 @@ def candidates(
             if (rank < ULTRA_MIN_RANK and not allow_lower) or not pool_ready(pool):
                 continue
         keys = quota_keys(arm, pools)
-        adjustment = weekly_adjustment(keys, quota, k)
-        low = "low" in headroom
-        paced = k > 0 and any(key in getattr(quota, "pace", {}) for key in keys)
-        ranked.append((priority, low and not paced, -adjustment, low, arm == host, arm))
+        ranked.append((priority, pace_key(keys, quota, k, "low" in headroom), arm == host, arm))
     if ranks:
         survivors = apply_backstop([item[-1] for item in ranked], pools)
         ranked = [item for item in ranked if item[-1] in survivors]

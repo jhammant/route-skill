@@ -357,3 +357,31 @@ def test_unknown_arm_without_dispatch_fails_before_launch():
 
     with pytest.raises(ValueError, match="no dispatch template for arm: custom"):
         dispatch_template("custom", pools)
+
+
+def test_rank_from_pools_toml_overrides_the_model_name(tmp_path):
+    """A model whose name says nothing about its tier takes the rank pools.toml gives it."""
+    from route.pools import load_pools
+    from route.ultra_select import model_rank
+    config = tmp_path / "pools.toml"
+    config.write_text('[pools.codex]\nshapes = ["coding:implement"]\nremote = true\n'
+                      'rank = 3\nmodel = { name = "gpt-6.3-astra" }\n'
+                      '[pools.newvendor]\nshapes = ["coding:implement"]\nremote = true\n'
+                      'model = { name = "brand-new-model" }\n', encoding="utf-8")
+
+    pools = load_pools(config)
+
+    assert model_rank(pools["codex"]) == 3
+    assert model_rank(pools["newvendor"]) == 0
+    assert pools["newvendor"].rank is None
+
+
+@pytest.mark.parametrize("bad", ["4", "-1", "true", '"high"', "2.5"])
+def test_rank_outside_zero_to_three_is_refused(tmp_path, bad):
+    """A typo in pools.toml fails loudly instead of silently mis-ranking an arm."""
+    from route.pools import load_pools
+    config = tmp_path / "pools.toml"
+    config.write_text(f'[pools.codex]\nshapes = ["coding:implement"]\nrank = {bad}\n', encoding="utf-8")
+
+    with pytest.raises(ValueError, match="rank must be a whole number from 0 to 3"):
+        load_pools(config)

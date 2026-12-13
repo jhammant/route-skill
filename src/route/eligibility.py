@@ -191,6 +191,13 @@ def precheck_passes(command: str, cwd: str | None = None, timeout: float = PRECH
     return proc.returncode == 0
 
 
+def pool_ready(pool: Pool) -> bool:
+    """Check the live prerequisites of a candidate before promoting it."""
+    return ((not pool.health_url or probe_health(pool.health_url))
+            and (not pool.requires_subcommand or subcommand_available(pool.requires_subcommand))
+            and (not pool.precheck or precheck_passes(pool.precheck)))
+
+
 def eligible_for(shape: str, pools: dict[str, Pool]) -> list[str]:
     """Step 3: arms that accept this shape at all, registry order.
 
@@ -200,18 +207,7 @@ def eligible_for(shape: str, pools: dict[str, Pool]) -> list[str]:
     An arm with a ``precheck`` is removed unless that command passes in the
     current directory, which is where the task will run.
     """
-    out = []
-    for name, pool in pools.items():
-        if not pool.accepts(shape):
-            continue
-        if pool.health_url and not probe_health(pool.health_url):
-            continue
-        if pool.requires_subcommand and not subcommand_available(pool.requires_subcommand):
-            continue
-        if pool.precheck and not precheck_passes(pool.precheck):
-            continue
-        out.append(name)
-    return out
+    return [name for name, pool in pools.items() if pool.accepts(shape) and pool_ready(pool)]
 
 
 def _bucket(percent_used: float) -> str:

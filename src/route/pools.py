@@ -156,9 +156,9 @@ class Pool:
     claude_cli: bool = False
     #: Override inferred provider lineage when a custom arm needs independent review.
     family: str = ""
-    #: /ultra's model tier for this arm (3 = the strongest models, 2 = strong, 1 = mechanical, 0 = weak).
+    #: Manual model tier for this arm (3 = the strongest models, 2 = strong, 1 = mechanical, 0 = weak).
     #: Set it in pools.toml when a model's name says nothing about its standing (a new release, a new
-    #: vendor, a local model that has caught up). None: ultra infers the tier from the model's name.
+    #: vendor, a local model that has caught up). None: use the role roster, then the model name.
     rank: int | None = None
     effort: str = "default"
 
@@ -183,6 +183,35 @@ class Pool:
         if shape.startswith("batch:") and self.batch_dispatch:
             return self.batch_dispatch, True
         return self.dispatch, False
+
+
+def fallback_rank(pool: Pool) -> int:
+    """An explicit pools.toml rank wins; otherwise pinned tier words outrank arm defaults."""
+    return pool.rank if pool.rank is not None else name_rank(pool)
+
+
+def name_rank(pool: Pool) -> int:
+    """The original model tier, independent of any manual override."""
+    name, model = pool.name.lower(), pool.model.name.lower()
+    words = set(re.findall(r"[a-z0-9]+", model))
+    if "fable" in words:
+        return 3
+    if "opus" in words:
+        return 2
+    if words & {"sonnet", "kimi"}:
+        return 1
+    if "haiku" in words:
+        return 0
+    # Codex's pinned OpenAI model retains its existing rank-two tier.
+    if name == "codex" and (words & {"gpt", "codex"}
+                             or any(re.fullmatch(r"o\d+", word) for word in words)):
+        return 2
+    if model in {"", "unknown", "claude"}:
+        if name in {"claude-work", "claude", "codex"}:
+            return 2
+        if name == "kimi":
+            return 1
+    return 0
 
 
 def pool_family(pool: Pool) -> str:

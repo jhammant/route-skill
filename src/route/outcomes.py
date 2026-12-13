@@ -6,7 +6,8 @@ import math
 from copy import copy
 
 from .memory import TaskMemory
-from .pools import Pool
+from .pools import Pool, fallback_rank
+from .roster import active_ranks, role_for
 from .router import Router
 from .stats import Stats
 from .storage import settlement_update
@@ -148,6 +149,7 @@ def escalate(
     *,
     already_escalated: bool = False,
     recorded: bool = False,
+    horizon: str = "short",
 ) -> str | None:
     """Retry once on the next-stronger eligible arm; None when capped.
 
@@ -157,12 +159,13 @@ def escalate(
         return None
     if not recorded:
         record_failure(router, shape, tier, failed_arm)
-    failed_strength = pools[failed_arm].strength
-    candidates = [
-        arm for arm in eligible
-        if arm in pools and pools[arm].strength > failed_strength
-    ]
-    if not candidates:
-        return None
-    candidates.sort(key=lambda a: pools[a].strength)
-    return candidates[0]
+    role = role_for(shape, tier, horizon)
+    ranks = active_ranks(role, pools)
+    if ranks:
+        strengths = ranks
+    elif role and any(pool.rank is not None for pool in pools.values()):
+        strengths = {a: fallback_rank(p) for a, p in pools.items()}
+    else:
+        strengths = {a: p.strength for a, p in pools.items()}
+    stronger = (a for a in eligible if a in pools and strengths[a] > strengths[failed_arm])
+    return min(stronger, key=strengths.get, default=None)

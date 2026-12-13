@@ -48,7 +48,7 @@ from .federate import (
     push,
     status,
 )
-from .pools import Pool, load_pools, pools_for_host
+from .pools import Pool, fallback_rank, load_pools, pools_for_host
 from .memory import TaskMemory
 from .outcomes import OUTCOME_EVENTS, escalate, score_from_fix_passes, settle, validate_score
 from .router import Router, cell_name, load_priors
@@ -56,13 +56,12 @@ from .digest import CONTEXT_LEVELS, DEFAULT_MAX_CHARS, find_transcript, build_di
 from .eligibility import fetch_usage, probably_private, quota_keys, quota_provider, quotamax_available
 from .sensitive import detect_sensitive
 from .shapes import SHAPES, ShapeClassification, classify_with_confidence
-from . import caps, jevclass
+from . import caps, jevclass, roster
 from .ship import RunResult, ShipAbort, build_pr_body, ship
 from .stats import report_quota, Decision, Stats, report_cells, report_throughput
 from .storage import JsonStorage, state_dir, state_lock
 from .surplus import load_surplus_k, weekly_adjustment
 from .swarm import arm_capacity, detect_swarm
-from .ultra_select import model_rank
 
 _PRIVATE_TOPIC_RE = re.compile(
     r"\.env\b|\b(?:private data|personal data|pii|customer data|medical|financial records)\b",
@@ -108,6 +107,7 @@ def plan_task(text: str, opts: argparse.Namespace, *, quota=None, exclude=(),
     classification = (ShapeClassification(args.shape, "high", "explicit") if args.shape else
                       classify_with_confidence(text, use_llm=args.llm_shape))
     long_horizon = is_long_horizon(text)
+    horizon = "long" if long_horizon else "short"
     if quota is None:
         quota = ({} if args.no_quota else
                  fetch_quota() if record else fetch_quota(cache_result=False))
@@ -206,9 +206,11 @@ def plan_task(text: str, opts: argparse.Namespace, *, quota=None, exclude=(),
             adjustments[arm] = weekly_adjustment(quota_keys(arm, pools), quota, k)
         if record or memory.salt_path.is_file():
             neighbours = memory.neighbours(text, shape, candidates, models=router.models)
+        ranks = roster.active_ranks(roster.role_for(shape, tier, horizon), pools, preview=not record)
         chosen = router.select(shape, tier, result.eligible, prefer=prefer,
                                record_impression=False, neighbours=neighbours, quota_adjustment=adjustments,
-                               model_ranks={arm: model_rank(pools[arm]) for arm in candidates})
+                               model_ranks=ranks or {a: fallback_rank(pools[a]) for a in candidates},
+                               prefer_strength=bool(ranks))
         why = "posterior" if any(sum(v) for v in observed.values()) else "prior"
         if long_horizon and not args.tier:
             why += "+long-horizon"
@@ -222,7 +224,7 @@ def plan_task(text: str, opts: argparse.Namespace, *, quota=None, exclude=(),
             why += f"-pressure:{chosen}"
 
     decision = Decision(cell=cell_name(shape, tier), shape=shape, tier=tier,
-                        eligible=result.eligible, chosen=chosen, why=why, host=host,
+                        eligible=result.eligible, chosen=chosen, why=why, host=host, horizon=horizon,
                         model=pools[chosen].model.ident(), effort=pools[chosen].effort,
                         source=getattr(args, "source", "route"), data_class=result.data_class,
                         no_quota=args.no_quota, context=getattr(args, "context", "brief"),
@@ -238,7 +240,7 @@ def plan_task(text: str, opts: argparse.Namespace, *, quota=None, exclude=(),
         "effort": decision.effort,
         "shape": shape,
         "tier": tier,
-        "horizon": "long" if long_horizon else "short",
+        "horizon": horizon,
         "cell": cell_name(shape, tier),
         "data_class": result.data_class,
         "eligible": result.eligible,
@@ -414,12 +416,13 @@ def _stronger(row: dict, text: str) -> PlanContext | None:
                 (a == host or pools[a].dispatch_for(shape)[0])]
     router = _build_router()
     eligible = router.available(shape, tier, eligible)
-    arm = escalate(router, shape, tier, failed, eligible, pools, recorded=True)
+    horizon = row.get("horizon") or ("long" if is_long_horizon(text) else "short")
+    arm = escalate(router, shape, tier, failed, eligible, pools, recorded=True, horizon=horizon)
     if not arm:
         return None
     decision = Decision(row["cell"], shape, tier, eligible, arm, f"escalation:{failed}",
                         model=pools[arm].model.ident(), effort=pools[arm].effort,
-                        parent_id=row["decision_id"], escalations=1, host=host, source=row["source"],
+                        parent_id=row["decision_id"], escalations=1, host=host, source=row["source"], horizon=horizon,
                         no_quota=row["no_quota"], data_class=result.data_class,
                         allow_network=row["allow_network"] and result.data_class != "sensitive")
     template, stdin = pools[arm].dispatch_for(shape)
@@ -934,6 +937,11 @@ def _parser(prog: str) -> argparse.ArgumentParser:
     swarms.add_argument("--json", action="store_true", help="print raw status records")
     swarms.add_argument("--all", action="store_true", help="include swarms older than 24 hours")
 
+    roster_parser = sub.add_parser("roster", help="inspect and approve model rankings by role")
+    roster_parser.add_argument("action", nargs="?", choices=("refresh", "hold", "apply"))
+    roster_parser.add_argument("--json", action="store_true")
+    roster_parser.set_defaults(func=lambda args: roster.command(args.action, args.json))
+
     s = sub.add_parser("stats")
     s.add_argument("--arm")
     s.add_argument("--history", action="store_true", help="also show retired models and legacy counts")
@@ -1165,7 +1173,7 @@ def _ttl_arg(text: str) -> int:
 
 
 _SUBCOMMANDS = {"task", "stats", "outcome", "settle", "repair", "reseed", "federate", "benchmark", "ship",
-                "swarm", "swarm-log", "swarms", "digest", "ultra", "caps"}
+                "swarm", "swarm-log", "swarms", "digest", "ultra", "caps", "roster"}
 
 
 def _run(argv: list[str] | None, *, auto: bool) -> int:

@@ -143,7 +143,7 @@ class Priority(NamedTuple):
     inferred: bool = False
 
 
-def _priority(row: dict) -> Priority:
+def priority(row: dict) -> Priority:
     manual = row.get("manual")
     if manual is not None:
         # An explicit zero stays below even an unmeasured model.
@@ -152,14 +152,16 @@ def _priority(row: dict) -> Priority:
     return Priority(row["rank"], True, direct, not direct and row.get("inferred") is not None)
 
 
+def role_pools(pools: dict[str, Pool]) -> list[Pool]:
+    """Planning and review can use coding arms. Batch-only arms cannot take role jobs."""
+    return [p for p in pools.values() if not p.shapes or any(not s.startswith("batch:") for s in p.shapes)]
+
+
 def build(pools: dict[str, Pool], boards: Boards) -> dict:
     router = Router(models={arm: pool.model.ident() for arm, pool in pools.items()})
     counts = _outcomes(router)
-    # Ultra can use a coding arm to plan or review, even if normal dispatch
-    # does not advertise those shapes. Batch-only arms never take these jobs.
-    arms = [p for p in pools.values() if not p.shapes or any(not s.startswith("batch:") for s in p.shapes)]
     roles = {role: [] for role in ROLES}
-    for pool in sorted(arms, key=lambda p: p.name):
+    for pool in sorted(role_pools(pools), key=lambda p: p.name):
         model = catalogue_id(pool)
         # The estimate is only used where this role contributes no evidence.
         inferred = _infer([b[model] for b in boards.values() if model in b and b[model].evidence])
@@ -167,7 +169,7 @@ def build(pools: dict[str, Pool], boards: Boards) -> dict:
             trials = counts[role, pool.name, pool.model.ident()]
             roles[role].append(_entry(pool, boards[role].get(model), inferred, *trials))
     for rows in roles.values():
-        rows.sort(key=_priority, reverse=True)
+        rows.sort(key=priority, reverse=True)
     return roles
 
 
@@ -206,7 +208,7 @@ def candidates(pools: dict[str, Pool], boards: Boards) -> list[dict]:
 def _positions(rows: list[dict]) -> dict:
     """Positions include ties: splitting a pair changes which arms pace can switch."""
     positions = {}
-    for _, peers in groupby(rows, key=_priority):
+    for _, peers in groupby(rows, key=priority):
         arms = [row["arm"] for row in peers]
         positions.update(dict.fromkeys(arms, (len(positions), len(arms))))
     return positions
@@ -347,6 +349,12 @@ def _live_row(pool: Pool, row: dict | None) -> dict:
     return row
 
 
+def live_rows(role: str, pools: dict[str, Pool], state: dict | None) -> dict[str, dict]:
+    """Match active evidence to today's model pins, falling back for new models."""
+    rows = {row["arm"]: row for row in state["active"].get(role, [])} if state else {}
+    return {arm: _live_row(pool, rows.get(arm)) for arm, pool in pools.items()}
+
+
 def active_ranks(role: str | None, pools: dict[str, Pool], *, preview: bool = False) -> dict[str, Priority]:
     """Only return live matches. A new model must never inherit the old one's record."""
     if not role:
@@ -355,8 +363,7 @@ def active_ranks(role: str | None, pools: dict[str, Pool], *, preview: bool = Fa
         state = current(preview=preview)
         if not state:
             return {}
-        rows = {row["arm"]: row for row in state["active"].get(role, [])}
-        return {arm: _priority(_live_row(pool, rows.get(arm))) for arm, pool in pools.items()}
+        return {arm: priority(row) for arm, row in live_rows(role, pools, state).items()}
     except (KeyError, TypeError, ValueError, OSError) as exc:
         print(f"route: using fallback ranks ({exc})", file=sys.stderr)
         return {}
@@ -423,7 +430,7 @@ def command(action: str | None, as_json: bool) -> int:
         roles = {}
         for role, rows in state["active"].items():
             live = [_live_row(pools[r["arm"]], r) for r in rows if r["arm"] in pools]
-            roles[role] = sorted(live, key=_priority, reverse=True)
+            roles[role] = sorted(live, key=priority, reverse=True)
     else:
         summary = "Preview. Run route roster refresh to activate."
         roles = build(load_pools(), read_scores())

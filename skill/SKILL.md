@@ -5,6 +5,17 @@ description: Decide where a task should run — Claude, Codex, Kimi, DeepSeek, a
 
 # /route — decide and explain, wait for confirmation
 
+## Conductor
+
+The starting session keeps Jon's intent, the conversation, permissions and
+the final word to Jon. Choose planning, building and review separately.
+Before planning a hard build, run `route best plan`. Before judging delegated
+work, run `route best review --exclude-family <author's family>` (for example,
+`openai` for Codex). In Codex, add `--host codex` to each command.
+Once confirmed, send the winner a self-contained brief and acceptance checks.
+If it says `stay here`, do that job here. For long builds, check `route best long`
+for a suggestion to move the whole job to another session.
+
 ## Host and executable
 
 In Codex, pass `--host codex` on every task invocation; in Claude Code use

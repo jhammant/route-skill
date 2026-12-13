@@ -45,14 +45,15 @@ def load_sensitive_patterns(path: str | Path | None = None) -> list[str]:
     return [os.path.expanduser(str(p)) for p in data.get("paths") or []]
 
 
-def names_sensitive_path(text: str, patterns: list[str]) -> str | None:
+def names_sensitive_path(text: str | Path, patterns: list[str]) -> str | None:
     """The allowlist pattern a path named in ``text`` falls under, or None.
 
     A glob pattern (``~/dev/clients/*``) matches a token directly; a plain
     path matches itself and anything beneath it.
     """
-    for token in text.split():
-        token = token.strip(_TOKEN_STRIP)
+    # A known directory is one path even if its name contains spaces.
+    tokens = (str(text),) if isinstance(text, Path) else (word.strip(_TOKEN_STRIP) for word in text.split())
+    for token in tokens:
         if not token:
             continue
         for pattern in patterns:
@@ -67,7 +68,7 @@ def names_sensitive_path(text: str, patterns: list[str]) -> str | None:
 
 
 def detect_sensitive(
-    text: str,
+    text: str | Path,
     *,
     flag: bool = False,
     task_field: bool = False,

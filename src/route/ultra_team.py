@@ -372,8 +372,8 @@ def team_intensity(window: dict | None, headroom: str | None, override: str | No
 
     Spare quota is what is left of the week's budget beyond the share already
     elapsed: at 10 percent used after six of seven days almost everything is
-    spare, so the last two days are not zeroed the way the router's surplus
-    bonus is. An override always wins; constrained headroom always leans.
+    spare, so team sizing includes the last two days of the week.
+    An override always wins. Constrained headroom otherwise leans.
     """
     if override in ("full", "lean"):
         return _intensity(override, f"requested (--{'thorough' if override == 'full' else 'lean'})")
@@ -1612,7 +1612,7 @@ def trim_team(analysts: list[Analyst], team_size: int) -> list[Analyst]:
 
 
 def _weekly_window(arm: str | None, pools: dict[str, Pool], quota: dict) -> tuple[dict | None, str | None]:
-    """The arm's tightest weekly window and its headroom, as ``ultra_select._adjustment`` reads them."""
+    """The raw weekly window and headroom for sizing a team after selecting its arm."""
     if arm is None:
         return None, None
     keys = quota_keys(arm, pools)

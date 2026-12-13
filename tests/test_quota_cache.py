@@ -3,13 +3,113 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 
 import pytest
 
 from route import eligibility
 from route.cli import main
 from route.router import Router
+from route.swarm import arm_capacity
+from route.ultra_select import candidates, surplus_adjustment
 from tests.conftest import MeanRNG
+
+
+@pytest.mark.parametrize("headroom,advised,expected", [
+    ("abundant", 8, 8), ("comfortable", 4, 4), ("constrained", 2, 2), ("critical", 1, 0),
+    ("comfortable", 3, 3), ("comfortable", True, 8), ("constrained", -1, 1),
+])
+def test_cached_parallelism_is_scoped_to_the_advising_account(monkeypatch, pools, headroom, advised, expected):
+    # Arrange
+    agent = {"ok": True, "headroom": headroom, "advice": {"parallelism": advised},
+             "backstop": {"available": False}}
+    pools["claude"] = replace(pools["claude"], parallel_limit=12)
+    monkeypatch.setattr(eligibility, "_run_json", lambda cmd, timeout: agent if cmd[1] == "agent" else [])
+    eligibility.fetch_quota()
+    monkeypatch.setattr(eligibility, "_run_json", lambda *args: pytest.fail("missed cache"))
+
+    # Act
+    quota = eligibility.fetch_quota()
+
+    # Assert
+    assert arm_capacity(12, "claude", pools, quota) == expected
+    assert arm_capacity(1, "claude", pools, quota) == min(1, expected)
+    assert arm_capacity(12, "kimi", pools, quota) == 8
+    pools["claude"] = replace(pools["claude"], parallel_limit=2)
+    assert arm_capacity(12, "claude", pools, quota) == min(2, expected)
+
+
+def test_work_account_advice_and_its_scoped_pace_follow_the_live_account(monkeypatch, pools):
+    # Arrange
+    agent = {"ok": True, "headroom": "comfortable", "advice": {"parallelism": 4},
+             "pace": [{"pool": "claude", "posture": "spend", "deltaPts": -17},
+                      {"pool": "claude:Fable", "posture": "hold", "deltaPts": 12},
+                      {"pool": "codex", "posture": "steady", "deltaPts": 1}],
+             "backstop": {"available": False}}
+    monkeypatch.setenv("CLAUDE_WORK_ACCOUNT", "1")
+    monkeypatch.setattr(eligibility, "_run_json", lambda cmd, timeout: agent if cmd[1] == "agent" else [])
+    pools["fable"] = replace(pools["claude"], quota_provider="claude-work", quota_scope="Fable")
+
+    # Act
+    quota = eligibility.fetch_quota()
+
+    # Assert
+    assert quota.parallelism == {"claude-work": 4}
+    assert set(quota.pace) == {"claude-work", "claude-work:Fable", "codex"}
+    assert surplus_adjustment("fable", pools, quota) < 0 < surplus_adjustment("claude", pools, quota)
+
+
+@pytest.mark.parametrize("claude,codex,expected", [
+    (("hold", 12), ("burn", -1), "codex"),
+    (("spend", -8), ("hold", 20), "claude"),
+    (("steady", 0), ("spend", -5), "codex"),
+    (("spend", -10.1), ("spend", -10), "claude"),
+    (("hold", 20), ("steady", 1), "codex"),
+    (("priority", -20), ("steady", 0), "codex"),
+])
+def test_route_and_ultra_follow_the_same_pace_over_conflicting_projections(
+        monkeypatch, pools, capsys, claude, codex, expected):
+    # Arrange a weekly projection favouring the other arm.
+    agent = {"ok": True, "headroom": "comfortable", "backstop": {"available": False},
+             "weekly": {"percentUsed": 75 if expected == "claude" else 0, "resetsInMinutes": 4320},
+             "pace": [{"pool": key, "posture": posture, "deltaPts": delta}
+                      for key, (posture, delta) in (("claude", claude), ("codex", codex))]}
+    providers = [{"id": "codex", "ok": True, "limits": [
+        {"label": "weekly", "percent": 81 if expected == "codex" else 0, "resetsInMinutes": 4320}]}]
+    monkeypatch.setattr(eligibility, "_run_json", lambda cmd, timeout: agent if cmd[1] == "agent" else providers)
+    monkeypatch.setattr("route.cli._build_router", lambda: Router(rng=MeanRNG()))
+
+    # Act
+    assert main(["--host", "claude", "--plan-only", "--no-llm", "--shape", "coding:implement",
+                 "--tier", "moderate", "build a parser"]) == 0
+    plan = json.JSONDecoder().raw_decode(capsys.readouterr().out)[0]
+    cached = eligibility.fetch_quota()
+
+    # Assert
+    assert plan["chosen"] == candidates(pools, cached)[0] == expected
+    for arm in ("claude", "codex"):
+        assert plan["quota_adjustment"][arm] == surplus_adjustment(arm, pools, cached)
+
+
+def test_invalid_and_expired_pace_fall_back_per_pool_and_credit_is_neutral(monkeypatch, pools):
+    # Arrange
+    agent = {"ok": True, "headroom": "comfortable", "backstop": {"available": True},
+             "weekly": {"percentUsed": 0, "resetsInMinutes": 4320},
+             "pace": [None, {"pool": "claude", "posture": "hold", "deltaPts": 20,
+                             "resetsAt": "2000-01-01T00:00:00Z"},
+                      {"pool": "claude", "posture": "hold", "deltaPts": "20"},
+                      {"pool": "codex", "posture": "burn", "deltaPts": -2},
+                      {"pool": "deepseek", "posture": "credit"}]}
+    monkeypatch.setattr(eligibility, "_run_json", lambda cmd, timeout: agent if cmd[1] == "agent" else [])
+
+    # Act
+    quota = eligibility.fetch_quota()
+
+    # Assert
+    assert set(quota.pace) == {"codex", "deepseek"}
+    assert surplus_adjustment("claude", pools, quota) == 0.15
+    assert surplus_adjustment("codex", pools, quota) > 0
+    assert surplus_adjustment("deepseek", pools, quota) == 0
 
 
 def test_successful_quota_probe_is_cached(monkeypatch):

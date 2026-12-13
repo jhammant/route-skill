@@ -8,7 +8,55 @@ import time
 
 import pytest
 
+from route import caps
 from route.cli import _dispatch
+
+
+@pytest.mark.parametrize("trailing_lines,expected", [(caps.TAIL_LINES - 1, 75), (caps.TAIL_LINES, 1)])
+def test_logged_refusal_window_counts_nonblank_lines_not_bytes(tmp_path, trailing_lines, expected):
+    # Arrange a large diagnostic on each line with intervening blank lines.
+    script = ("import sys\nprint('Usage limit reached')\n"
+              f"for _ in range({trailing_lines}): print('x' * 70000 + '\\n')\n"
+              "sys.exit(1)")
+
+    # Act
+    rc = _dispatch([sys.executable, "-c", script], "task", target="codex", log=tmp_path / "agent.log")
+
+    # Assert
+    assert rc == expected
+    assert bool(caps.active_caps()) == (expected == 75)
+
+
+@pytest.mark.parametrize("logged", [False, True])
+def test_tracked_success_quoting_a_limit_preserves_output_without_parking_the_arm(tmp_path, capsys, logged):
+    # Arrange
+    log = tmp_path / "agent.log" if logged else None
+    script = ("import sys\nprint('answer' * 20000, flush=True)\n"
+              "print('Usage limit reached', file=sys.stderr)")
+
+    # Act
+    rc = _dispatch([sys.executable, "-c", script], "task", target="codex", log=log, on_start=lambda pid: None)
+
+    # Assert
+    assert rc == 0 and not caps.active_caps()
+    output = capsys.readouterr()
+    if logged:
+        assert log.read_text() == "answer" * 20000 + "\nUsage limit reached\n"
+    else:
+        assert output.out.startswith("answer" * 20000) and output.err == "Usage limit reached\n"
+
+
+@pytest.mark.parametrize("suffix,expected", [("", 75), ("completed", 0)])
+def test_logged_exit_zero_measures_the_whole_trimmed_response(tmp_path, suffix, expected):
+    # Arrange whitespace spanning multiple chunks is internal only when more text follows.
+    script = f"print('Usage limit reached' + '\\n' * 140000 + {suffix!r})"
+
+    # Act
+    rc = _dispatch([sys.executable, "-c", script], "task", target="codex", log=tmp_path / "agent.log")
+
+    # Assert
+    assert rc == expected
+    assert bool(caps.active_caps()) == (expected == 75)
 
 
 @pytest.mark.parametrize("stdin", [False, True])
@@ -123,10 +171,6 @@ def _gone(pid: int) -> bool:
 def test_dispatch_never_hands_the_parent_stdin_to_a_delegate(tmp_path):
     # Arrange: a delegate that blocks reading stdin, the way `codex exec` reads
     # "additional input" from any open stdin.
-    import os
-    import subprocess
-    import sys
-    from route import cli
     script = tmp_path / "reads_stdin.py"
     script.write_text("import sys\nsys.stdin.read()\nprint('stdin closed')\n")
     read_end, write_end = os.pipe()  # a parent stdin that never reaches EOF
@@ -134,7 +178,7 @@ def test_dispatch_never_hands_the_parent_stdin_to_a_delegate(tmp_path):
     os.dup2(read_end, 0)
     try:
         # Act
-        rc = cli._dispatch([sys.executable, str(script)], "task", timeout=10)
+        rc = _dispatch([sys.executable, str(script)], "task", timeout=10)
     finally:
         os.dup2(saved, 0)
         for fd in (read_end, write_end, saved):

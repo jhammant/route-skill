@@ -79,6 +79,64 @@ def load_surplus_k() -> float:
     return min(DEFAULT_K, max(0.0, float(raw)))
 
 
+# Spend and burn are one group in quotamax, ordered by distance behind the curve.
+# Some versions reserve "priority" windows for interactive Claude work.
+_POSTURE = {"spend": 2, "burn": 2, "steady": 0, "priority": -1, "hold": -2}
+
+
+def parse_pace(agent, *, now: datetime | None = None) -> dict[str, dict]:
+    """Index the agent's live pace rows by pool, including provider and model windows."""
+    if not isinstance(agent, dict) or not isinstance(agent.get("pace"), list):
+        return {}
+    now = now or datetime.now(timezone.utc)
+    pace = {}
+    for row in agent["pace"]:
+        if not isinstance(row, dict):
+            continue
+        key, posture = row.get("pool"), row.get("posture")
+        if not isinstance(key, str) or not key or not isinstance(posture, str):
+            continue
+        if posture != "credit":
+            delta = row.get("deltaPts")
+            if posture not in _POSTURE or not _finite_number(delta) or abs(delta) > 100:
+                continue
+            reset = row.get("resetsAt")
+            if reset is not None:
+                try:
+                    if datetime.fromisoformat(reset.replace("Z", "+00:00")) <= now:
+                        continue
+                except (ValueError, TypeError, AttributeError):
+                    continue
+        # The agent calls its own Claude account "claude" even in a work session.
+        account = agent.get("account")
+        if isinstance(account, str) and account and (key == "claude" or key.startswith("claude:")):
+            key = account + key[len("claude"):]
+        pace[key] = row
+    return pace
+
+
+def weekly_adjustment(keys: list[str], quota: dict[str, str], k: float) -> float:
+    """Use the tighter of account and model pace, projecting only missing readings."""
+    pace = getattr(quota, "pace", {})
+    weekly = getattr(quota, "weekly", {})
+    adjustments = []
+    for key in keys:
+        if key in pace:
+            row = pace[key]
+            # Prepaid credit has no weekly target. A positive delta is ahead of pace.
+            if row["posture"] == "credit":
+                adjustments.append(0.0)
+            else:
+                # A delta can move a posture by at most one step. Keep the
+                # whole range inside [-k, k] without rounding away close ties.
+                adjustments.append(k * (_POSTURE[row["posture"]] - row["deltaPts"] / 100) / 3)
+        elif key in weekly or quota.get(key) == "constrained":
+            window = weekly.get(key, {})
+            adjustments.append(quota_adjustment(window.get("percentUsed"), window.get("resetsInMinutes"),
+                                                k, headroom=quota.get(key)))
+    return min(adjustments, default=0.0)
+
+
 def parse_weekly(agent, providers, *, now: datetime | None = None) -> dict[str, dict]:
     """Keep weekly windows from the same payloads used for headroom gates.
 

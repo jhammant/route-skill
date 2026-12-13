@@ -90,6 +90,24 @@ def test_router_clamps_negative_adjustments_and_supports_deprecated_keyword(rout
     assert router.select(**kwargs, surplus_bonus={"claude": -100}) == "claude"
 
 
+def test_pacing_only_switches_between_peers_even_when_their_draws_differ(router, monkeypatch):
+    # Arrange: both arms start with identical evidence, but Claude samples higher.
+    draws = iter([0.81, 0.8] * 3)
+    monkeypatch.setattr(router._rng, "betavariate", lambda *args: next(draws))
+    kwargs = dict(shape="coding:implement", tier="moderate", eligible=["claude", "codex"],
+                  quota_adjustment={"claude": -0.15, "codex": 0.15})
+
+    # Act
+    peers = router.select(**kwargs, model_ranks={"claude": 2, "codex": 2})
+    different_rank = router.select(**kwargs, model_ranks={"claude": 3, "codex": 2})
+    router.reward("coding:implement", "moderate", "claude")
+    different_evidence = router.select(**kwargs, model_ranks={"claude": 2, "codex": 2})
+
+    # Assert
+    assert peers == "codex"
+    assert different_rank == different_evidence == "claude"
+
+
 def test_cli_explains_pressure_and_keeps_signed_deprecated_alias(monkeypatch, capsys):
     # Arrange: constrained Claude is the only included survivor.
     quota = QuotaSnapshot({"claude": "constrained", "codex": "critical", "kimi": "critical", "deepseek": "ok"},

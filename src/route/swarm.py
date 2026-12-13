@@ -12,9 +12,8 @@ decides *how many*:
   a swarm only helps when the task genuinely splits into independent units,
   each with its own acceptance check. units == 1 means no swarm, regardless
   of headroom.
-- ``headroom_cap`` scales to quota, because a swarm multiplies burn by n:
-  abundant -> pool limit, comfortable -> 8, constrained -> 1 (no swarm),
-  critical -> the arm is already ineligible, so 0.
+- ``headroom_cap`` comes from the pool's quotamax advice, falling back to
+  the legacy headroom table. Critical always means zero capacity.
 
 Statistical honesty — do not inflate the posterior. A 12-unit swarm produces
 12 results, but they are HIGHLY CORRELATED: one task, one model, one moment.
@@ -32,12 +31,15 @@ individually — a swarm that writes into one shared tree will corrupt it.
 from __future__ import annotations
 
 import re
+import threading
 from dataclasses import dataclass
 
+from .eligibility import gate_keys, quota_provider
+from .pools import Pool
 from .router import Router
 from .stats import Decision, Stats
 
-#: quotamax headroom -> fan-out cap. "abundant" resolves to the pool's own
+#: Fallback when quotamax gave no parallelism. "abundant" resolves to the pool's own
 #: parallel_limit inside plan_swarm.
 HEADROOM_CAPS: dict[str, int | None] = {
     "abundant": None,  # up to pool.parallel_limit
@@ -101,19 +103,31 @@ def detect_swarm(text: str, shape: str) -> SwarmHint:
     return SwarmHint(units >= 2 and not sequential and not single, units, cues)
 
 
-def plan_swarm(units: int, parallel_limit: int, headroom: str) -> int:
+def plan_swarm(units: int, parallel_limit: int, headroom: str, *, parallelism: int | None = None) -> int:
     """How many instances to dispatch: min(units, pool limit, headroom cap).
 
     Returns 0 when the headroom is critical (the arm should not have been
     eligible at all) and 1 when there is nothing to fan out.
     """
-    if units <= 1 or parallel_limit <= 1:
-        return 1 if units >= 1 else 0
-    cap = HEADROOM_CAPS.get(headroom, 1)  # unknown headroom: no swarm
-    if cap == 0:
+    if units < 1 or headroom == "critical":
         return 0
+    cap = parallelism if parallelism is not None else HEADROOM_CAPS.get(headroom, 1)
     effective_cap = parallel_limit if cap is None else cap
     return max(1, min(units, parallel_limit, effective_cap))
+
+
+def arm_capacity(units: int, arm: str, pools: dict[str, Pool], quota: dict[str, str]) -> int:
+    """One limit for the route hint, swarm assignments and running workers."""
+    if any(quota.get(key) == "critical" for key in gate_keys(arm, pools)):
+        return 0
+    provider = quota_provider(arm, pools)
+    return plan_swarm(units, pools[arm].parallel_limit, quota.get(provider) or "comfortable",
+                      parallelism=getattr(quota, "parallelism", {}).get(provider))
+
+
+def provider_slots(quota: dict[str, str]) -> dict[str, threading.Semaphore]:
+    """Share advised slots across all model arms on an account in one run."""
+    return {key: threading.Semaphore(limit) for key, limit in getattr(quota, "parallelism", {}).items()}
 
 
 def record_swarm_outcome(

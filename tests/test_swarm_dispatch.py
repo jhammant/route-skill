@@ -633,6 +633,34 @@ def test_spilled_and_queued_concurrency_obeys_arm_and_global_limits(repo, tmp_pa
     assert fake.max_active <= 3
 
 
+def test_provider_advice_bounds_hint_spill_and_running_workers_across_arms(repo, tmp_path, offline, monkeypatch):
+    # Arrange two arms sharing one account. Its reading differs from both the
+    # agent advice for Claude and the legacy "ok" cap.
+    fake, registry = offline
+    registry["kimi"] = replace(registry["kimi"], quota_provider="codex")
+    agent = {"ok": True, "headroom": "comfortable", "advice": {"parallelism": 4},
+             "backstop": {"available": False}}
+    providers = [{"id": "codex", "ok": True, "advice": {"parallelism": 2}, "limits": [{"percent": 40}]}]
+    monkeypatch.setattr("route.eligibility._run_json",
+                        lambda cmd, timeout: agent if cmd[1] == "agent" else providers)
+    quota = cli.fetch_quota()
+    units = [dict(unit(name), tier="hard", task="Implement 4 files") for name in ("a", "b", "c", "d")]
+    unpinned = dict(shared="", units=units)
+    pinned = manifest_file(repo, tmp_path, [dict(u, pool=arm) for u, arm in
+                                           zip(units, ("codex", "kimi", "codex", "kimi"))])
+
+    # Act
+    assignments, _ = swarm_dispatch.assign_units(unpinned, options(), quota)
+    code = cli.main_auto(["swarm", str(pinned), "--host", "codex", "--no-amail", "--max-parallel", "4"])
+
+    # Assert
+    assert assignments[0].plan["swarm"]["cap"] == 2
+    assert [a.arm for a in assignments[:3]] == ["codex", "codex", "claude"]
+    assert "+spill:codex" in assignments[2].plan["why"]
+    assert code == 0 and len(fake.agents) == 4
+    assert fake.max_active == 2
+
+
 def test_quota_is_fetched_once_and_unit_pin_beats_swarm_pin(repo, tmp_path, offline, monkeypatch):
     # Arrange
     calls = []

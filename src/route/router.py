@@ -252,6 +252,7 @@ class Router:
         neighbours: list[dict] | None = None,
         quota_adjustment: dict[str, float] | None = None,
         surplus_bonus: dict[str, float] | None = None,
+        model_ranks: dict[str, int] | None = None,
     ) -> str:
         # Check eligibility and read the distribution from the same locked state.
         with self.storage.transaction():
@@ -279,11 +280,15 @@ class Router:
             a, b = posterior[arm]
             posterior[arm] = (a + weight * score, b + weight * (1 - score))
 
-        def sample(arm: str) -> float:
-            adjustment = adjustments.get(arm, 0.0)
-            return self._rng.betavariate(*posterior[arm]) + min(0.15, max(-0.15, adjustment))
-
-        return max(eligible, key=sample)
+        # Thompson sampling chooses the winning distribution. Independent draws almost
+        # never tie, even for identical posteriors. Pace can switch only between peers
+        # with that same evidence and model rank, never across a quality difference.
+        draws = {arm: self._rng.betavariate(*posterior[arm]) for arm in eligible}
+        winner = max(eligible, key=draws.get)
+        ranks = model_ranks or {}
+        peers = (arm for arm in eligible if posterior[arm] == posterior[winner]
+                 and ranks.get(arm) == ranks.get(winner))
+        return max(peers, key=lambda arm: (adjustments.get(arm, 0.0), draws[arm]))
 
     def adjust(self, shape: str, tier: str, arm: str, trials: float, rewards: float) -> None:
         """Apply one settlement's change in trial mass and earned credit together."""

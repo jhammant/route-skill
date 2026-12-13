@@ -15,6 +15,7 @@ import threading
 import time
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -27,7 +28,7 @@ from .outcomes import settle
 from .shapes import SHAPES
 from .stats import Stats
 from .storage import atomic_write, state_dir
-from .swarm import plan_swarm
+from .swarm import arm_capacity, provider_slots
 from .swarm_channel import Channel, ChannelError, HubPoller, Worker, amail_binary, mcp_runtime, open_channel
 from .swarm_status import SwarmStatus, utc_now
 from .ultra_safety import run_checked
@@ -180,6 +181,8 @@ def assign_units(manifest: dict, args: argparse.Namespace, quota: dict) -> tuple
     assignments, held = [], []
     cells: dict[tuple, list[str]] = defaultdict(list)
     counts: Counter = Counter()
+    provider_counts: Counter = Counter()
+    advice = getattr(quota, "parallelism", {})
     for unit in manifest["units"]:
         text = "\n\n".join(part for part in (manifest["shared"], unit["task"]) if part)
         opts = _options(args, manifest, unit)
@@ -190,9 +193,10 @@ def assign_units(manifest: dict, args: argparse.Namespace, quota: dict) -> tuple
         cell = (plan["shape"], plan["tier"], plan["data_class"], opts.pool)
 
         def has_room(arm):
-            cap = plan_swarm(counts[arm] + 1, ctx.pools[arm].parallel_limit,
-                             quota.get(quota_provider(arm, ctx.pools)) or "comfortable")
-            return counts[arm] + 1 <= cap
+            provider = quota_provider(arm, ctx.pools)
+            if provider in advice and provider_counts[provider] >= advice[provider]:
+                return False
+            return counts[arm] < arm_capacity(len(manifest["units"]), arm, ctx.pools, quota)
 
         previous = [arm for arm in cells[cell] if arm in plan["eligible"]]
         reused = next((arm for arm in previous if has_room(arm)), None)
@@ -217,6 +221,7 @@ def assign_units(manifest: dict, args: argparse.Namespace, quota: dict) -> tuple
         if chosen not in cells[cell]:
             cells[cell].append(chosen)
         counts[chosen] += 1
+        provider_counts[quota_provider(chosen, ctx.pools)] += 1
         assignments.append(Assignment(unit, text, plan, ctx))
     return assignments, held
 
@@ -429,7 +434,8 @@ def worker_state(agent_rc: int, check_rc: int, committed: bool, commit_error: st
 
 def _run_unit(a: Assignment, manifest: dict, directory: Path, args: argparse.Namespace,
               semaphore: threading.Semaphore, brief: str, argv: list[str], env: dict,
-              address: str | None, cancel: Cancellation, live_status: SwarmStatus) -> dict:
+              address: str | None, cancel: Cancellation, live_status: SwarmStatus,
+              provider_slot: threading.Semaphore | None = None) -> dict:
     identity = a.unit["id"]
     worktree, log = directory / "wt" / identity, directory / "logs" / f"{identity}.log"
 
@@ -459,7 +465,7 @@ def _run_unit(a: Assignment, manifest: dict, directory: Path, args: argparse.Nam
                 "state": "failed", "accepted": False, "wall_clock_s": wall_clock, "log": str(log), "committed": False,
                 "capped": capped}
 
-    with semaphore:
+    with semaphore, provider_slot or nullcontext():
         if cancel.requested.is_set():
             return {}
         started = time.monotonic()
@@ -476,10 +482,11 @@ def _run_unit(a: Assignment, manifest: dict, directory: Path, args: argparse.Nam
                 raise RuntimeError(f"could not determine starting commit for retry of {identity}")
             base_sha = start.stdout.strip()
         print(f"swarm: {identity} starts on {a.arm}", flush=True)
+        detected: list[caps.Cap] = []
         try:
             agent_rc = cli._dispatch(argv, brief, target=a.arm, stdin=a.ctx.task_on_stdin,
                                      cwd=worktree, env=env, log=log, timeout=args.unit_timeout,
-                                     on_start=on_start)
+                                     on_start=on_start, on_cap=detected.append)
         except BaseException as exc:
             cancel.finish(identity)
             live_status.unit(identity, state="failed", pid=None,
@@ -489,13 +496,9 @@ def _run_unit(a: Assignment, manifest: dict, directory: Path, args: argparse.Nam
         cancel.finish(identity)
         if cancel.requested.is_set():
             return cancelled(130)
-        try:
-            cap = caps.detect_cap(log.read_text(encoding="utf-8", errors="replace"), agent_rc)
-        except OSError:
-            cap = None
-        if cap is not None:
+        if detected:
             # The cap is remembered, so the units queued behind this one and later routing skip the window.
-            record = caps.record_cap(a.arm, a.ctx.pools, cap, source=f"swarm:{manifest['swarm_id']}:{identity}")
+            record = caps.record_cap(a.arm, a.ctx.pools, detected[0], source=f"swarm:{manifest['swarm_id']}:{identity}")
             return capped_result(record, agent_rc, "Not checked: the arm reported a usage cap, so nothing was built.")
         live_status.unit(identity, state="checking", pid=None, agent_rc=agent_rc)
         with log.open("a", encoding="utf-8") as output:
@@ -685,9 +688,10 @@ def _run_swarm(manifest: dict, args: argparse.Namespace, quota: dict, assignment
         for a in assignments:
             _remember(a, swarm_id)
         counts = Counter(a.arm for a in assignments)
-        semaphores = {a.arm: threading.Semaphore(max(1, plan_swarm(
-            counts[a.arm], a.ctx.pools[a.arm].parallel_limit,
-            quota.get(quota_provider(a.arm, a.ctx.pools)) or "comfortable"))) for a in assignments}
+        # A user pin can override critical headroom. Such units run serially.
+        semaphores = {a.arm: threading.Semaphore(max(1, arm_capacity(
+            counts[a.arm], a.arm, a.ctx.pools, quota))) for a in assignments}
+        slots = provider_slots(quota)
         if channel:
             poller = HubPoller(channel, directory / "channel.jsonl", on_message=live_status.channel)
             poller.start()
@@ -697,8 +701,9 @@ def _run_swarm(manifest: dict, args: argparse.Namespace, quota: dict, assignment
         futures: list = []
         try:
             for a, prepared_unit in zip(assignments, prepared):
+                slot = slots.get(quota_provider(a.arm, a.ctx.pools))
                 futures.append(executor.submit(_run_unit, a, manifest, directory, args,
-                                               semaphores[a.arm], *prepared_unit, cancel, live_status))
+                                               semaphores[a.arm], *prepared_unit, cancel, live_status, slot))
             for future in as_completed(futures):
                 result = future.result()
                 results_by_id[result["id"]] = result

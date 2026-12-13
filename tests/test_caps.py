@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import multiprocessing
 import os
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import BrokenBarrierError
+from unittest.mock import patch
 
 import pytest
 
@@ -297,6 +300,52 @@ def test_marked_caps_remove_the_arm_from_ultra_selection_and_the_next_rank_takes
 
 # -- the record and its expiry -----------------------------------------------------
 
+def _update_caps(action, ready, after_read):
+    read = caps._stored_caps
+
+    def coordinated_read():
+        rows = read()
+        # Without the lock both writers reach this barrier with the same snapshot.
+        # With it the first times out, writes, then the second reads the new state.
+        try:
+            after_read.wait(timeout=0.5)
+        except BrokenBarrierError:
+            pass
+        return rows
+
+    with patch.object(caps, "_stored_caps", coordinated_read):
+        ready.wait(timeout=10)
+        if action == "clear":
+            caps.clear_caps("kimi")
+        else:
+            caps.record_cap(action, {}, Cap(window="weekly"))
+
+
+@pytest.mark.parametrize("other,expected", [("claude", {"codex", "claude", "kimi"}), ("clear", {"codex"})])
+def test_concurrent_cap_updates_preserve_both_processes_changes(other, expected):
+    # Arrange two separate interpreters sharing the isolated state directory.
+    caps.record_cap("kimi", {}, Cap(window="weekly"))
+    ctx = multiprocessing.get_context("spawn")
+    ready, after_read = ctx.Barrier(2), ctx.Barrier(2)
+    workers = [ctx.Process(target=_update_caps, args=(action, ready, after_read)) for action in ("codex", other)]
+
+    # Act
+    for worker in workers:
+        worker.start()
+    try:
+        for worker in workers:
+            worker.join(timeout=15)
+    finally:
+        for worker in workers:
+            if worker.is_alive():
+                worker.kill()
+                worker.join()
+
+    # Assert the actual replacements on disk, including the concurrent clear.
+    assert [worker.exitcode for worker in workers] == [0, 0]
+    assert {row["arm"] for row in json.loads(caps.caps_path().read_text())["caps"]} == expected
+
+
 def test_a_recorded_cap_gates_later_quota_snapshots_until_it_resets(arms, clock, monkeypatch):
     # Arrange: quotamax reports the account as fine and knows no Fable window, as on the day.
     monkeypatch.setattr(eligibility, "_run_json", lambda cmd, timeout: (
@@ -346,6 +395,30 @@ def test_a_newer_cap_for_the_same_arm_replaces_the_older_record(arms, clock):
 
     assert rows["claude-work-fable"]["keys"] == ["claude-work", "arm:claude-work-fable"]
     assert rows["claude-work-fable"]["until"] == NOW + 900 and set(rows) == {"claude-work-fable", "codex"}
+
+
+@pytest.mark.parametrize("action", ["record", "clear", "clear-expired"])
+def test_writing_caps_prunes_resets_on_disk_and_keeps_other_live_windows(arms, clock, action):
+    # Arrange
+    caps.record_cap("codex", arms, Cap(resets_at=NOW + 20))
+    caps.record_cap("claude-work", arms, Cap(resets_at=NOW + 80))
+    caps.record_cap("claude-work-fable", arms, Cap(model="Fable", resets_at=NOW + 90))
+    clock[0] = NOW + 20
+
+    # Act
+    if action == "record":
+        caps.record_cap("claude-work", arms, Cap(resets_at=NOW + 100))
+    elif action == "clear":
+        caps.clear_caps("claude-work")
+    else:
+        assert caps.clear_caps("codex") == []
+
+    # Assert against the file itself, before active_caps can filter it.
+    saved = json.loads(caps.caps_path().read_text())["caps"]
+    expected = {"claude-work-fable": NOW + 90}
+    if action != "clear":
+        expected["claude-work"] = NOW + (100 if action == "record" else 80)
+    assert {row["arm"]: row["until"] for row in saved} == expected
 
 
 def test_the_host_arm_s_own_key_never_crosses_between_accounts(arms, clock, monkeypatch):

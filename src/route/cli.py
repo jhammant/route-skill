@@ -14,9 +14,11 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from contextlib import ExitStack
 from copy import copy
@@ -58,8 +60,9 @@ from . import caps, jevclass
 from .ship import RunResult, ShipAbort, build_pr_body, ship
 from .stats import report_quota, Decision, Stats, report_cells, report_throughput
 from .storage import JsonStorage, state_dir, state_lock
-from .surplus import load_surplus_k, quota_adjustment
-from .swarm import detect_swarm, plan_swarm
+from .surplus import load_surplus_k, weekly_adjustment
+from .swarm import arm_capacity, detect_swarm
+from .ultra_select import model_rank
 
 _PRIVATE_TOPIC_RE = re.compile(
     r"\.env\b|\b(?:private data|personal data|pii|customer data|medical|financial records)\b",
@@ -198,21 +201,14 @@ def plan_task(text: str, opts: argparse.Namespace, *, quota=None, exclude=(),
         # A plan is not execution evidence: dispatch or settlement owns the trial.
         observed = router.observed_counts(shape, tier)
         candidates = prefer or result.eligible
-        weekly = getattr(quota, "weekly", {})
         k = load_surplus_k()
         for arm in candidates:
-            # A model-scoped arm is paced by the tighter of its pool's week and its model's week.
-            keys = quota_keys(arm, pools)
-            window = max((weekly.get(key, {}) for key in keys),
-                         key=lambda w: w.get("percentUsed") or 0, default={})
-            headroom = next((quota.get(key) for key in reversed(keys) if quota.get(key)), None)
-            adjustments[arm] = quota_adjustment(
-                window.get("percentUsed"), window.get("resetsInMinutes"), k,
-                headroom=headroom)
+            adjustments[arm] = weekly_adjustment(quota_keys(arm, pools), quota, k)
         if record or memory.salt_path.is_file():
             neighbours = memory.neighbours(text, shape, candidates, models=router.models)
         chosen = router.select(shape, tier, result.eligible, prefer=prefer,
-                               record_impression=False, neighbours=neighbours, quota_adjustment=adjustments)
+                               record_impression=False, neighbours=neighbours, quota_adjustment=adjustments,
+                               model_ranks={arm: model_rank(pools[arm]) for arm in candidates})
         why = "posterior" if any(sum(v) for v in observed.values()) else "prior"
         if long_horizon and not args.tier:
             why += "+long-horizon"
@@ -277,8 +273,7 @@ def plan_task(text: str, opts: argparse.Namespace, *, quota=None, exclude=(),
         # on the record: the user declared the data public, and whether that overrode the safety net
         plan["data_class_override"] = {"flag": "--open", "content_safety_net_matched": safety_net_overridden}
     hint = detect_swarm(text, shape)
-    cap = plan_swarm(hint.units, pools[chosen].parallel_limit,
-                     quota.get(quota_provider(chosen, pools)) or "comfortable")
+    cap = arm_capacity(hint.units, chosen, pools, quota)
     plan["swarm"] = {**asdict(hint), "cap": cap,
                      "suggested": hint.suggested and cap >= 2}
     if hint.suggested and cap < 2:
@@ -483,7 +478,9 @@ def _kill_delegate(proc: subprocess.Popen) -> None:
 def _dispatch(template: str | list[str], task: str, *, target: str | None = None,
               stdin: bool = False, cwd: str | Path | None = None,
               env: dict[str, str] | None = None, log: str | Path | None = None,
-              timeout: float | None = None, on_start: Callable[[int], None] | None = None) -> int:
+              timeout: float | None = None, on_start: Callable[[int], None] | None = None,
+              on_cap: Callable[[caps.Cap], None] | None = None) -> int:
+    """Detect refusals once. Swarm and ultra supply on_cap to record run-specific details."""
     if not template:
         print("dispatch: no command configured for this pool", file=sys.stderr)
         return 127
@@ -514,21 +511,18 @@ def _dispatch(template: str | list[str], task: str, *, target: str | None = None
             kwargs["timeout"] = timeout
         with ExitStack() as stack:
             if log is not None:
-                kwargs["stdout"] = stack.enter_context(Path(log).open("w", encoding="utf-8"))
+                kwargs["stdout"] = stack.enter_context(Path(log).open("w+", encoding="utf-8", errors="replace"))
                 kwargs["stderr"] = subprocess.STDOUT
+            elif target and on_start is not None:
+                # Keep tracked output off pipes: a descendant can keep a pipe open
+                # after its parent exits. Scan and replay both channels.
+                for channel in ("stdout", "stderr"):
+                    kwargs[channel] = stack.enter_context(
+                        tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace"))
             if on_start is None:
                 if target and log is None:
                     kwargs.update(capture_output=True, text=True, errors="replace")
                 proc = subprocess.run(argv, env=child_env, **kwargs)
-                if target and log is None:
-                    stdout = getattr(proc, "stdout", "") or ""
-                    stderr = getattr(proc, "stderr", "") or ""
-                    print(stdout, end="", flush=True)
-                    print(stderr, file=sys.stderr, end="", flush=True)
-                    cap = caps.detect_cap(stdout + "\n" + stderr, proc.returncode)
-                    if cap:
-                        caps.record_cap(target, load_pools(), cap, source="dispatch")
-                        return 75
             else:
                 input_text = kwargs.pop("input", None)
                 wait_timeout = kwargs.pop("timeout", None)
@@ -545,6 +539,27 @@ def _dispatch(template: str | list[str], task: str, *, target: str | None = None
                         _kill_delegate(proc)
                         proc.communicate()
                         raise
+            if target:
+                if log is not None:
+                    cap = caps.detect_cap_streams([kwargs["stdout"]], proc.returncode)
+                elif on_start is not None:
+                    cap = caps.detect_cap_streams([kwargs["stdout"], kwargs["stderr"]], proc.returncode)
+                    for stream, destination in ((kwargs["stdout"], sys.stdout), (kwargs["stderr"], sys.stderr)):
+                        stream.seek(0)
+                        shutil.copyfileobj(stream, destination)
+                        destination.flush()
+                else:
+                    stdout = getattr(proc, "stdout", "") or ""
+                    stderr = getattr(proc, "stderr", "") or ""
+                    print(stdout, end="", flush=True)
+                    print(stderr, file=sys.stderr, end="", flush=True)
+                    cap = caps.detect_cap(stdout + "\n" + stderr, proc.returncode)
+                if cap:
+                    if on_cap is not None:
+                        on_cap(cap)
+                    else:
+                        caps.record_cap(target, load_pools(), cap, source="dispatch")
+                    return 75
     except subprocess.TimeoutExpired:
         print(f"dispatch: timed out after {timeout}s", file=sys.stderr)
         return 124

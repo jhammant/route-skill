@@ -633,12 +633,19 @@ def _dispatch_event(run: ultra.Run, arm: str, pools: dict[str, Pool], host: str,
                     log_name: str, timeout: float, mcp_config: Path | None, role: str,
                     doing: str) -> tuple[int, str, dict | None]:
     """``dispatch``, plus the quota event when the output was a usage cap."""
-    rc, text = _dispatch_raw(run, arm, pools, host, prompt, cwd, log_name, timeout, mcp_config)
-    cap = caps.detect_cap(text, rc)
-    if cap is None:
-        return rc, text, None
-    stem = Path(log_name).stem
-    return CAPPED, text, run.cap_hit(role or stem.split("-")[0], doing or stem, arm, cap, pools)
+    with run.dispatch_slot(arm, pools):
+        # A queued part can be cancelled or lose its window while waiting for a slot.
+        if run.stopping.is_set():
+            return 130, "", None
+        standing = run.capped_since(arm, pools)
+        if standing is not None:
+            # The queued role's fallback must not overwrite the original event.
+            return CAPPED, "", dict(standing, role=role, doing=doing)
+        rc, text, cap = _dispatch_raw(run, arm, pools, host, prompt, cwd, log_name, timeout, mcp_config)
+        if cap is None:
+            return rc, text, None
+        stem = Path(log_name).stem
+        return CAPPED, text, run.cap_hit(role or stem.split("-")[0], doing or stem, arm, cap, pools)
 
 
 def dispatch_moving(run: ultra.Run, role: str, doing: str, arm: str | None, pools: dict[str, Pool], host: str,
@@ -673,7 +680,7 @@ def dispatch_moving(run: ultra.Run, role: str, doing: str, arm: str | None, pool
 
 
 def _dispatch_raw(run: ultra.Run, arm: str, pools: dict[str, Pool], host: str, prompt: str, cwd: Path,
-                  log_name: str, timeout: float, mcp_config: Path | None) -> tuple[int, str]:
+                  log_name: str, timeout: float, mcp_config: Path | None) -> tuple[int, str, caps.Cap | None]:
     log = run.dir / "logs" / log_name
     template = research_template(arm, pools, host=host, mcp_config=mcp_config)
     pid_box: list[int] = []
@@ -683,16 +690,19 @@ def _dispatch_raw(run: ultra.Run, arm: str, pools: dict[str, Pool], host: str, p
             pid_box.append(pid)
             run.track(pid)
 
+    detected: list[caps.Cap] = []
     try:
-        rc = cli._dispatch(template, prompt, target=arm, cwd=cwd, log=log, timeout=timeout, on_start=started)
+        rc = cli._dispatch(template, prompt, target=arm, cwd=cwd, log=log, timeout=timeout,
+                           on_start=started, on_cap=detected.append)
     finally:
         with _LOCK:
             for pid in pid_box:
                 run.untrack(pid)
     try:
-        return rc, log.read_text(encoding="utf-8", errors="replace")
+        text = log.read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return rc, ""
+        text = ""
+    return rc, text, detected[0] if detected else None
 
 
 def repair_prompt(error: str, block: str, begin: str, end: str, header: str = "") -> str:
@@ -951,6 +961,7 @@ def stop_parts(run: ultra.Run, cancel: threading.Event, executor: ThreadPoolExec
     are signalled with their groups, SIGTERM first and SIGKILL after a grace.
     """
     cancel.set()
+    run.stopping.set()
     executor.shutdown(wait=False, cancel_futures=True)
     with _LOCK:
         pids = list(run.progress["pids"])

@@ -69,10 +69,15 @@ turn the network on for that one Codex run (`-c sandbox_workspace_write.network_
 `~/.codex/config.toml` is never changed). Use it only when the brief needs sockets
 and touches nothing sensitive. It is refused with `--sensitive`, other pools ignore
 it, and the plan records `allow_network: true`. Run the final test pass yourself either way.
-If the content safety net wrongly marks public work as sensitive (it matches words like
-"customer data" even in "no customer data"), pass `--open` to declare the data public; it
-overrides only that keyword guess, never `--sensitive`, `--private` or a `sensitive.toml`
-path, and the plan records `data_class_override`. Only use it when the data really is public.
+
+> “privacy wise, I'm happy to use public models for most stuff, unless I explicitly say so.” — Jon, 13 Dec 2026
+
+“Customer data”, “medical records” and `.env` only add a `private-topic` cue
+to the plan. Hosted models stay eligible. Likely credentials trigger the
+safety net and block Jev and `--allow-network`. Remove real secrets before
+routing. For a public example, `--open` clears the credential match and
+records `data_class_override`. It fails with `--sensitive`, `--private` or a
+`sensitive.toml` path.
 
 Rules that still apply in auto mode:
 
@@ -80,7 +85,7 @@ Rules that still apply in auto mode:
   a path listed in `sensitive.toml`, or explicit `--needs-context`. This also
   applies to swarm and /ultra unit pins. A refusal exits 2 before dispatch,
   with no fallback or impression. Pin the host or a local pool instead.
-- A remote pin beats a private-content guess alone and can spend critical
+- A remote pin can override a credential match alone and spend critical
   quota. Each produces a warning on stderr and a marker in `why`
   (`+pin-over-private-cue` or `+pin-at-critical`). Other inferred cues still
   yield to a pin. Host and local pins are unchanged.

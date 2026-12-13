@@ -301,11 +301,11 @@ def test_run_checked_missing_program_is_a_failed_check(tmp_path, monkeypatch):
     "password: hunter2hunter2",
     "password: 'hunter2hunter2hunter2'",
     "API_KEY=abc123def456ghi789",
-    "summarise the customer data export",
+    "Use sk-fake-example-key-1234",
     "'db_password' : 'hunter2hunter2'",
     '{"api_key" : "abc123def456ghi789"}',
 ])
-def test_screen_digest_flags_credentials_or_private_data(text):
+def test_screen_digest_flags_credentials(text):
     reason = screen_digest(text)
 
     assert reason
@@ -316,6 +316,7 @@ def test_screen_digest_flags_credentials_or_private_data(text):
     "", "Implemented parser tests and checked the README.",
     "Use a server secret for signed links; no credentials in code.",
     "Document password policy and API key rotation.",
+    "Summarise the customer data export and medical records. Document .env settings.",
     '{"password_policy": "Rotate credentials every 12 months."}',
 ])
 def test_screen_digest_passes_ordinary_text(text):

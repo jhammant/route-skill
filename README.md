@@ -20,35 +20,25 @@ $ route "classify 4000 commit messages into categories"
 }
 ```
 
-## Sensitive work runs on hardware you own
+## Privacy is explicit
 
-Mention credentials, customer data or a `.env` and the remote pools are removed
-outright — and it prefers your **local** machine over Claude, because that is
-the only arm where the data never leaves at all:
+> “privacy wise, I'm happy to use public models for most stuff, unless I explicitly say so.” — Jon, 13 Dec 2026
 
-```text
-$ route "audit the customer database credentials"
-{
-  "chosen": "local-batch",
-  "data_class": "sensitive",
-  "removed_by_sensitivity": ["codex", "kimi", "free", "deepseek"],
-  "why": "posterior+sensitive:local-preferred(auto-detected)"
-}
+Mentioning “customer data”, “medical records” or `.env` adds a `private-topic`
+cue to the plan. Hosted models stay eligible. Use `--private` to keep an
+unpinned task on the host or `--sensitive` to prefer local models and exclude
+other providers. Paths in `sensitive.toml` work like `--sensitive`.
+
+```sh
+route "Implement a parser for customer data"
+route --sensitive "Implement a parser for customer data"
 ```
 
-That is a **veto, not a score** — it holds even when every other arm is idle. If
-nothing eligible remains, it fails loudly rather than quietly falling back to a
-remote pool, which is the exact failure the flag exists to prevent.
-
-Detection is explicit by design (`--sensitive`, a task field, or a path
-allowlist in `sensitive.toml`). The content match above is a **one-way safety
-net**: a hit escalates caution, a miss proves nothing. Do not rely on it —
-a heuristic that misses silently ships private data to a third party.
-
-When it misfires the other way (public work that mentions "customer data" to say there
-is none), `--open` declares the data public. It overrides only the content match, never
-an explicit signal (`--sensitive`, `--private`, a `sensitive.toml` path, which all make
-`--open` fail loudly), and the plan records `data_class_override` so it stays auditable.
+Pasted keys and password assignments can trigger the credential safety net.
+It treats unpinned work as sensitive and blocks Jev and `--allow-network`.
+Remove real credentials before routing. For a public example that triggers
+the check, `--open` clears the match and records `data_class_override` in the
+plan. It fails with `--private`, `--sensitive` or a configured sensitive path.
 
 ## Six arms, four cost classes
 
@@ -64,7 +54,7 @@ an explicit signal (`--sensitive`, `--private`, a `sensitive.toml` path, which a
 flowchart LR
   A[task] --> B[shape<br/>closed vocabulary]
   B --> C{vetoes<br/>context · sensitive · cross-repo}
-  C -->|sensitive| L[local only]
+  C -->|sensitive| L[host or local, prefer local]
   C -->|clear| D[eligible by shape]
   D --> E[drop arms with no quota]
   E --> F[bandit picks<br/>Thompson]
@@ -128,12 +118,12 @@ task text
    `research`, `writing`, `orchestration`). Privacy-critical: the shape is the
    federation key, so it can never be free text. Unknown maps to `orchestration`,
    which never routes away.
-2. **Veto** — context, cross-repo orchestration, private data or no clear
+2. **Veto** — context, cross-repo orchestration, `--private` or no clear
    acceptance check can keep a task on the host (default `claude`). `--pool`
    beats inference. A remote pin with `--private`, `--sensitive`, a configured
    sensitive path or explicit `--needs-context` exits 2 without dispatch,
    fallback or an impression. Pin the host or a local pool instead. A remote
-   pin over a private-content guess alone or at critical quota warns on stderr
+   pin over a credential match alone or at critical quota warns on stderr
    and adds `+pin-over-private-cue` or `+pin-at-critical` to `why`.
 3. **Eligibility** — `pools.py` is a config-driven arm registry
    (`~/.config/route/pools.toml`); a new model is a config entry, not a code change.
@@ -939,8 +929,8 @@ jev = true
 It needs a `jev` command on PATH (or `ROUTE_JEV_CMD`) that accepts
 `jev ask --questions FILE --file - --json` and prints the API's JSON reply.
 
-- A sensitive or private task is never sent (`--sensitive`, `--private`, a
-  `sensitive.toml` path, or the content safety net).
+- Jev skips tasks with `--sensitive`, `--private`, a `sensitive.toml` path
+  or a credential match that hasn't been cleared with `--open`.
 - An explicit `--shape` or `--tier` is never second-guessed.
 - Jev's shape replaces the rules only when it gives its pick a probability of
   0.5 or more, and a `batch:*` answer still needs the rules' own volume cue.
@@ -1006,7 +996,7 @@ and already paid for. If sensitivity leaves **no** eligible arm, routing fails
 loudly with the reason; it never silently falls back to a remote arm, because
 that fallback is the exact failure the flag exists to prevent.
 
-Sensitivity is detected from **explicit signals only**:
+You can mark a task sensitive in three ways.
 
 1. `--sensitive` on the command line.
 2. A `sensitive: true` field on a task passed programmatically.
@@ -1018,11 +1008,10 @@ Sensitivity is detected from **explicit signals only**:
 
    A task naming a file under one of those paths is sensitive.
 
-Content matching for private material is an **additional safety net**: a hit
-treats an unpinned task as sensitive and prefers local arms. Explicit `--private`
-keeps unpinned work on the host. Content matching must never be the only signal you
-rely on: a false negative can send private data to a third party. When unsure,
-mark the task sensitive yourself.
+The safety net also checks for pasted credentials. An unpinned match prefers
+local arms. A remote pin can override that match with a warning, but Jev
+and `--allow-network` stay blocked. Mark private work explicitly even if the
+task mentions a sensitive topic.
 
 ```text
 $ route --sensitive "rotate the API credentials in the production .env file"

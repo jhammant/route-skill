@@ -64,12 +64,17 @@ next to the existing ones in tests/api/. Goal check: pytest -q tests/api
 
 ## 2. Pick the context
 
+> “privacy wise, I'm happy to use public models for most stuff, unless I explicitly say so.” — Jon, 13 Dec 2026
+
+Mentioning “customer data”, “medical records” or `.env` alone leaves hosted
+models eligible and allows the digest to be shared.
+
 - `--context brief` (default): the goal text only. Use it when the goal stands
   on its own.
 - `--context digest`: each unit also gets this conversation minus tool output.
-  Use it when the job depends on what was decided here. A digest that looks
-  like it holds credentials or private data is refused; write those decisions
-  into the goal instead.
+  Use it when the job depends on what was decided here. If the digest contains
+  a likely credential or a path listed in `sensitive.toml`, /ultra deletes it
+  and shares only the goal.
 
 `--session ID` takes the digest from another session (default: this one).
 

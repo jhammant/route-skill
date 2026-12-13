@@ -43,8 +43,7 @@ ALLOWED: list[tuple[str, ...]] = [
 
 _OUTPUT_LIMIT = 20_000
 _FORBIDDEN = re.compile(r"[;|><`&$\r\n\x00]")
-# Digests can quote JSON keys or contain unquoted YAML values; neither format
-# should evade the existing private-content heuristic's credential threshold.
+# Apply the same credential threshold to quoted JSON keys and unquoted YAML values.
 _COLON_SECRET = re.compile(
     r"\b[\w-]*(?:password|passwd|secret|token|api[_-]?key|credential)s?"
     r"[\"']?\s*:\s*[\"']?(?=[^\s\"']{12,})(?=[^\s\"']*\d)[^\s\"']+",
@@ -217,5 +216,5 @@ def screen_digest(text: str) -> str | None:
     if detect_sensitive(text):
         return "digest names a configured sensitive path"
     if probably_private(text) or _COLON_SECRET.search(text):
-        return "digest may contain credentials or private data"
+        return "digest may contain credentials"
     return None

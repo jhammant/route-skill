@@ -17,6 +17,7 @@ BT31_SPEC = (
 def test_design_words_are_not_sensitive():
     assert not probably_private(BT31_SPEC)
     assert not probably_private("rotate the API key and token credentials config")
+    assert not probably_private("summarise the customer data export")
 
 
 def test_actual_secrets_are_sensitive():
@@ -26,7 +27,6 @@ def test_actual_secrets_are_sensitive():
     assert probably_private("-----BEGIN RSA PRIVATE KEY-----")
     assert probably_private("API_KEY=abc123def456ghi789")
     assert probably_private("password: 'hunter2hunter2hunter2'")
-    assert probably_private("summarise the customer data export")
 
 
 def test_feature_build_beats_summarise_words():

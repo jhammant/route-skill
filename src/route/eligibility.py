@@ -85,12 +85,8 @@ _CROSS_REPO_RE = re.compile(
     r"multiple (repos|repositories|directories)|several (repos|directories))\b",
     re.IGNORECASE,
 )
-# Only actual private material counts: key-shaped strings, private-key blocks,
-# `name=<value>` secret assignments, and named categories of personal data.
-# Design vocabulary ("a server secret", "no credentials in code", "password
-# policy") is not a signal — specs say those words without containing any.
-_PRIVATE_RE = re.compile(
-    r"\.env\b|\b(private data|personal data|pii|customer data|medical|financial records)\b|"
+# Only credential patterns affect routing. Topic words are informational in the plan.
+_CREDENTIAL_RE = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----|"
     r"\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}|"
     r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|"
@@ -108,11 +104,8 @@ _NO_ACCEPTANCE_RE = re.compile(
 
 
 def probably_private(text: str) -> bool:
-    """Content safety net. A hit means "treat as sensitive"; a miss proves nothing.
-
-    Only ever used to increase caution — never to clear a task for a remote arm.
-    """
-    return bool(_PRIVATE_RE.search(text or ""))
+    """Check for pasted credentials. A miss never proves the task is public."""
+    return bool(_CREDENTIAL_RE.search(text or ""))
 
 
 def detect_veto(
@@ -141,7 +134,7 @@ def detect_veto(
         return Veto("needs-context", "needs this conversation's context — no other pool has it")
     if cross_repo or _CROSS_REPO_RE.search(text):
         return Veto("cross-repo", "cross-repo / multi-directory orchestration — remote pools are dir-sandboxed")
-    if not skip_private and (private or (not trust_open and _PRIVATE_RE.search(text))):
+    if not skip_private and (private or (not trust_open and probably_private(text))):
         return Veto("private-data", "private data must not leave the machine")
     if no_acceptance or _NO_ACCEPTANCE_RE.search(text):
         return Veto("no-acceptance", "no clear acceptance check — can't verify a hand-off")
@@ -558,7 +551,7 @@ def check_pin(pin: str, pools: dict[str, Pool], *, host: str, private: bool = Fa
                 "or drop the flag if it was wrong.", 2)
     warnings = {}
     if private_cue:
-        warnings["pin-over-private-cue"] = f"pin to '{pin}' overrides a private content cue"
+        warnings["pin-over-private-cue"] = f"pin to '{pin}' overrides a private content cue (possible credential)"
     if quota and any(quota.get(key) == "critical" for key in gate_keys(pin, pools)):
         warnings["pin-at-critical"] = f"pinned pool '{pin}' is at critical quota"
     return warnings
@@ -609,7 +602,7 @@ def gate(
         # safety net (keep claude AND local-*, prefer local), so it subsumes
         # the private-data veto — later vetoes still apply.
         skip_private=sensitive,
-        # --open: the user declared the data public, so the keyword guess is overridden.
+        # --open clears a credential match on public examples.
         trust_open=open_data,
     )
     if veto is not None:

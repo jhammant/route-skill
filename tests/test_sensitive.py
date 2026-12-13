@@ -77,7 +77,7 @@ def test_sensitive_batch_shape_without_local_raises(pools):
 def test_sensitive_subsumes_the_private_data_regex(pools):
     """The content regex is a safety net; an explicit sensitive signal gets
     the better handling instead of a hard pin to claude."""
-    result = gate("rotate the API credentials in the production .env file",
+    result = gate("rotate API_KEY=fake-example-1234",
                   "coding:implement", pools, sensitive=True)
     assert result.veto is None
     assert "local-agent" in result.eligible and "claude" in result.eligible
@@ -87,7 +87,7 @@ def test_sensitive_subsumes_the_private_data_regex(pools):
 def test_sensitive_does_not_swallow_later_vetoes(pools):
     """Subsuming the private-data net must not hide the orchestration veto:
     a sensitive task with an unclassifiable shape still never routes away."""
-    result = gate("rotate the API credentials in the production .env file",
+    result = gate("rotate API_KEY=fake-example-1234",
                   "orchestration", pools, sensitive=True)
     assert result.veto is not None and result.veto.name == "orchestration"
     assert result.eligible == ["claude"]

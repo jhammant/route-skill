@@ -80,9 +80,15 @@ Then:
 Pinning another remote provider with `--private`, `--sensitive`, a configured
 sensitive path or explicit `--needs-context` exits 2 without dispatch,
 fallback or an impression. Pin the host or a local pool instead. This also
-applies to swarm and /ultra unit pins. A remote pin over a private-content
-guess alone or at critical quota still runs, with a warning on stderr and
+applies to swarm and /ultra unit pins. A remote pin over a credential
+match alone or at critical quota still runs, with a warning on stderr and
 `+pin-over-private-cue` or `+pin-at-critical` in `why`.
+
+> “privacy wise, I'm happy to use public models for most stuff, unless I explicitly say so.” — Jon, 13 Dec 2026
+
+“Customer data”, “medical records” and `.env` only add a `private-topic` cue
+to the plan. Hosted models stay eligible. Use `--private` to keep unpinned
+work on the host.
 
 `--sensitive` sets the dataClass to `sensitive`: remote providers other than the
 current host are vetoed at the eligibility stage, including `deepseek` and
@@ -107,13 +113,12 @@ tiers at £0/month, rate-limited and REMOTE. It takes `batch:*` work plus
 `coding:test`/`coding:review` only, and is eligible only while the proxy's
 `/healthz` answers. Several free tiers train on submitted prompts, so
 sensitive data is excluded from `free` before quota or the bandit are
-consulted. Without a pin, content matching escalates potentially private tasks
-to sensitive, preferring local arms, and `--private` keeps work on the host.
-When in doubt, mark the task `--sensitive`. When the safety
-net misfires on public work (for example a brief saying "no customer data"),
-pass `--open` to declare the data public. It overrides only the keyword guess,
-never `--sensitive`, `--private` or a `sensitive.toml` path, and the plan
-records `data_class_override`.
+consulted.
+
+The safety net treats likely credentials as sensitive. Remove real secrets
+before routing. If a public example triggers the check, `--open` clears the
+match for routing, Jev and networking. The plan records `data_class_override`.
+`--open` fails with `--sensitive`, `--private` or a `sensitive.toml` path.
 
 Classification uses local rules by default. Setting `jev = true` under
 `[classify]` in `~/.config/route/config.toml` or setting `ROUTE_JEV=1` enables

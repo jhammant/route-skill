@@ -638,7 +638,7 @@ def test_swarm_keeps_pin_markers_on_reuse(repo, tmp_path, offline, capsys, monke
     # Arrange
     fake, _ = offline
     monkeypatch.setattr(cli, "fetch_quota", lambda: quota)
-    workers = [dict(unit(name, pool="kimi"), task="Use no customer data") for name in ("one", "two")]
+    workers = [dict(unit(name, pool="kimi"), task="Use sk-fake-example-key-1234") for name in ("one", "two")]
     path = manifest_file(repo, tmp_path, workers)
 
     # Act
@@ -916,7 +916,7 @@ def test_failed_unit_suggests_stronger_eligible_arm_without_retry(repo, tmp_path
 
 
 def test_inferred_sensitive_material_also_refuses_network(repo, tmp_path, offline):
-    path = manifest_file(repo, tmp_path, [{**unit("one", pool="codex"), "task": "Update the production .env file"}])
+    path = manifest_file(repo, tmp_path, [{**unit("one", pool="codex"), "task": "Rotate API_KEY=fake-example-1234"}])
     assert run(path, "--allow-network") == 2
     assert not state_dir().exists()
 

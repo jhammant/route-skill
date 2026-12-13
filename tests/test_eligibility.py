@@ -16,7 +16,8 @@ VETO_CASES = [
     # (kwargs or text trigger, expected veto name)
     ("Pick up from what we were doing earlier in this conversation", {}, "needs-context"),
     ("Update the shared library across repos and bump every consumer", {}, "cross-repo"),
-    ("Rotate the secrets in our .env files", {}, "private-data"),
+    ("Rotate sk-fake-example-key-1234", {}, "private-data"),
+    ('Rotate password = "fake-example-1234"', {}, "private-data"),
     ("Clean this up — there is no clear acceptance check for it", {}, "no-acceptance"),
     ("anything", {"needs_context": True}, "needs-context"),
     ("anything", {"cross_repo": True}, "cross-repo"),
@@ -49,7 +50,7 @@ def test_user_pin_beats_inference(pools):
 
 def test_veto_does_not_consult_quota(pools):
     """claude critical in quotamax cannot block a veto landing on claude."""
-    result = gate("rotate the credentials in our .env", "coding:debug", pools,
+    result = gate("rotate API_KEY=fake-example-1234", "coding:debug", pools,
                   quota={"claude": "critical"})
     assert result.eligible == ["claude"]
 

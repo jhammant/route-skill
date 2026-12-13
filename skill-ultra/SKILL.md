@@ -1,6 +1,6 @@
 ---
 name: ultra
-description: Run a goal as your own ultracode with `route ultra`. It plans the goal into independent units with checks, builds them in parallel on the best models in whichever pools have quota, has a different model family review each one, fixes confirmed bugs, merges onto an ultra/<run-id> branch and runs a check for the whole goal. It never merges into your branch and never pushes. Use when the user types /ultra, says "ultra this", "run this with ultra" or "my own ultracode", or wants a multi-model build of a goal without approving each step. Also use it for multi-agent research, with `route ultra --research`, when the user says "ultra research", "/ultra --research" or "research this with ultra", or asks for a broad investigation that would otherwise fan out into many agents; it answers read-only on the second account first and writes one cited report. Also use it for analysis teams, with `route ultra --team`, for app reviews, website audits, go-live checks, decisions, due diligence and code audits, when the user says "review my app", "audit this site", "is this ready to go live", "ultra team" or "get a team on this", or wants several expert views on one question; analysts on different models work independently, cross-examine each other's claims and write one report.
+description: Run a goal as your own ultracode with `route ultra`. It plans the goal into independent units with checks, builds them in parallel on the best models in whichever pools have quota, requests a review of each non-trivial unit, fixes confirmed bugs, merges onto an ultra/<run-id> branch and runs a check for the whole goal. It never merges into your branch and never pushes. Use when the user types /ultra, says "ultra this", "run this with ultra" or "my own ultracode", or wants a multi-model build of a goal without approving each step. Also use it for multi-agent research, with `route ultra --research`, when the user says "ultra research", "/ultra --research" or "research this with ultra", or asks for a broad investigation that would otherwise fan out into many agents; it answers read-only on the second account first and writes one cited report. Also use it for analysis teams, with `route ultra --team`, for app reviews, website audits, go-live checks, decisions, due diligence and code audits, when the user says "review my app", "audit this site", "is this ready to go live", "ultra team" or "get a team on this", or wants several expert views on one question; analysts on different models work independently, cross-examine each other's claims and write one report.
 ---
 
 # /ultra — your own ultracode, on the best models with quota
@@ -14,17 +14,26 @@ description: Run a goal as your own ultracode with `route ultra`. It plans the g
    models take part. Sonnet and Kimi join only with `--allow-lower-models`,
    and only when nothing better is left. Among equal models it spends the
    second account first: the one whose weekly quota would otherwise go unused.
-3. Each non-trivial unit that passes its check is reviewed by a model from a
-   different family (Anthropic work goes to OpenAI, and the other way round).
-   A finding counts only when running its repro command shows the bug.
-4. Confirmed findings go back for at most two fix passes per unit.
-5. Accepted branches are merged onto `ultra/<run-id>`. Build artefacts
+3. Acceptance requires a successful worker, a passing check and a result
+   commit. If the worker and check
+   both succeed but the branch remains at the base commit, Ultra reports
+   `no-change`. This also applies to a replacement worker after a usage cap.
+   Ultra skips review, fixes and merging for that unit and leaves the
+   model's score unchanged. Another model reviews each non-trivial change,
+   preferably from a different family. If no reviewer returns a valid review,
+   the unit stays out of the merge.
+4. A failed check or a bug Ultra can reproduce triggers a fix. Each unit gets
+   up to two fix passes in total. Once its check and the commands that exposed
+   the bugs all pass, the repaired code gets a fresh review, even for a small
+   change.
+5. Cleared branches are merged onto `ultra/<run-id>`. Build artefacts
    (`__pycache__`, `*.pyc`, caches, `node_modules`) are never staged, and
    checks run with `PYTHONDONTWRITEBYTECODE=1`, so they cannot cause add/add
    conflicts. A conflict on real files gets the integrator model one pass to
    resolve it; if that fails the unit is marked `conflict` and the merge is
-   undone. Then the goal check runs there, outcomes are settled for the
-   router, and `summary.md` is written.
+   undone. The router credits merged units only if the final goal check
+   passes. If it fails or cannot run, the entire build earns zero credit.
+   The result goes in `summary.md`.
 
 It never merges into the base branch or main, and never pushes. Merging is the
 user's call.
@@ -105,9 +114,8 @@ Run it with the Bash tool's `run_in_background` and the longest timeout
 told when it exits. Don't read worker logs or worktrees while it runs.
 
 To keep planning and building on particular pools, pass `--pool ARM` (repeatable), e.g.
-`--pool claude-work` to spend the second Claude account's Opus. Reviewers still come from
-another model family, and a unit is held rather than moved off the pinned pools when they
-run out of quota.
+`--pool claude-work` to spend the second Claude account's Opus. Reviewers can use other
+eligible pools. Units are held when the pinned pools run out of quota.
 
 Other flags: `--repo PATH` and `--base REV` (default: this repo at `HEAD`),
 `--max-units N` (default 10), `--max-parallel N` (default 6),
@@ -119,8 +127,8 @@ stops a run.
 
 | Exit | Meaning |
 |---|---|
-| 0 | Every unit merged and the goal check passed on the integration branch. |
-| 1 | Some units were not merged (failed, held or conflict), or the goal check failed. |
+| 0 | Every unit merged or reported `no-change`, and the goal check passed. |
+| 1 | A unit failed, was held or conflicted, or the goal check failed. |
 | 2 | It could not plan, or no usable model had quota. |
 
 On exit 2, tell the user why and, when no top model had quota, offer
@@ -164,18 +172,18 @@ a worker log only when a unit failed, and then only that unit's log.
 
 Tell the user, in a few lines rather than pasted JSON:
 
-- the integration branch, `ultra/<run-id>`, and what the goal check proved:
-  `summary.md` says "passed on N of M units" and lists the units that were not
-  merged. A pass on fewer than all units is NOT the goal passing; say so;
-- which units passed, and which failed, conflicted or were held, with the
-  reason;
+- the integration branch, `ultra/<run-id>`, and what the goal check proved.
+  If a unit failed, conflicted or was held, explain that a passing check
+  covers only the work that reached the integration branch.
+- which units merged, which reported `no-change`, and why any others failed,
+  conflicted or were held.
 - any paths a unit changed outside its planned `touches` (the "out of scope"
   column); they do not fail the unit, but the user should look at them;
 - which reviews found real bugs (confirmed by their repro) and whether the
   fixes held; say so when a review was same-family rather than cross-family;
 - quota spent per pool, and every line under "Quota events" (a model that hit
   its usage cap, and which arm took over);
-- the exact merge command from `summary.md`, such as
+- the exact merge command if `summary.md` includes one, such as
   `git merge --no-ff ultra/<run-id>` on the base branch. Don't run it.
 
 Outcomes are already settled: don't run `route settle` on the units. Failed
@@ -295,8 +303,8 @@ and `summary.json` sit next to it). Open a part's log,
 `route ultra --team [LAYOUT] "<question>"` puts a question to a team of
 analysts, each with its own role and lens. They work independently and
 read-only on the best arms with quota, every third one on a different model
-family; their findings are merged into claims, verifiers from another family
-try to refute each claim, critic rounds add the angles nobody covered, and a
+family. Their findings are merged into claims, verifiers try to refute each
+claim, critic rounds add the angles nobody covered, and a
 synthesizer writes one report. Nothing is built unless you add `--fix`.
 
 Use it when the user wants a review, an audit or a decision looked at from
@@ -356,6 +364,12 @@ route ultra --team <layout> "<question>" --url <url> --json
 - `--plan-only` only when the user wants to see the team first.
 - `--context`, `--session`, `--max-parallel N` and `--allow-lower-models` as
   in research mode.
+
+For a single vote, the team prefers a verifier from a different family than the author.
+A three-vote panel uses at least two eligible model families when quota allows.
+Two Claude accounts count as one family. If only one family can vote, even
+after a quota switch, the report and `verdicts.json` flag the claim as
+`reduced-independence`. Mention that limit when reporting the verdict.
 
 Analysts, verifiers, critics and the planner run under research mode's rules:
 Claude with no Edit, Write or NotebookEdit; Codex with

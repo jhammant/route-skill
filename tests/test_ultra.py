@@ -240,9 +240,14 @@ def test_sensitive_goal_stays_local_through_review_even_if_planner_omits_path(re
     code = run_ultra("Create two files for /client/acme", repo=repo)
 
     # Assert
-    assert code == 0
+    assert code == 1
     assert {binary for binary, *_ in calls(fake)} == {"fake-anthropic"}
-    _, run_dir = latest_run()
+    summary, run_dir = latest_run()
+    assert summary["integration"]["merged"] == []
+    assert all(row["state"] == "review failed" and "no reviewer with quota" in row["reason"]
+               for row in summary["units"])
+    assert all(row["final_score"] == 0 and "accepted" not in row["outcome_events"]
+               for row in cli.Stats().decisions())
     assert json.loads((run_dir / "manifest.json").read_text())["sensitive"] is True
 
 
@@ -279,7 +284,13 @@ def test_full_run_builds_reviews_fixes_integrates_and_settles(repo, fake, monkey
     assert by_id["beta"]["state"] == "merged" and by_id["beta"]["fix_passes"] == 0
     roles = [(binary, role, who) for binary, role, who, _ in calls(fake)]
     assert ("fake-anthropic", "planner", "plan") in roles
-    assert ("fake-openai", "reviewer", "alpha") in roles and ("fake-anthropic", "fixer", "alpha") in roles
+    assert [role for _, role, who in roles if who == "alpha"] == ["worker", "reviewer", "fixer", "reviewer"]
+    assert roles.count(("fake-openai", "reviewer", "alpha")) == 2
+    assert (run_dir / "logs" / "review-alpha-1.log").is_file()
+    assert (run_dir / "logs" / "review-alpha-fix-1-1.log").is_file()
+    assert [row["final_score"] for row in cli.Stats().decisions()] == [0.7, 1.0]
+    assert [row["score"] for row in cli.TaskMemory().rows()] == [0.7, 1.0]
+    assert all("accepted" in row["outcome_events"] for row in cli.Stats().decisions())
     assert [c for c in calls(fake) if c[1] == "planner"][0][3] == str(run_dir / "plan-1")
     assert not (run_dir / "plan-1").exists() and not (run_dir / "review" / "alpha").exists()
     # Settled exactly once per unit, graded, within this swarm.
@@ -293,6 +304,58 @@ def test_full_run_builds_reviews_fixes_integrates_and_settles(repo, fake, monkey
     for name in ("plan.json", "manifest.json", "progress.json", "summary.json"):
         assert (run_dir / name).is_file()
     assert json.loads((run_dir / "progress.json").read_text())["state"] == "done"
+
+
+def test_no_change_skips_review_and_merge_and_leaves_full_credit_for_its_peer(repo, fake, monkeypatch):
+    # Arrange
+    noop = unit("alpha", touches=["alpha.txt"], check="bash tests/passes.sh")
+    units = [dict(row, shape="coding:implement") for row in (noop, two_units()[1])]
+    write_plan(fake, plan(units, goal_check="bash tests/check_beta.sh"))
+    settles = settle_recorder(monkeypatch)
+
+    # Act
+    rc = run_ultra("Create two files", repo=repo)
+
+    # Assert
+    summary, run_dir = latest_run()
+    progress = json.loads((run_dir / "progress.json").read_text())
+    alpha, beta = summary["units"]
+    assert rc == 0 and summary["integration"]["goal_check_passed"]
+    assert alpha["state"] == progress["units"]["alpha"]["state"] == "no-change"
+    assert alpha["settled"] is False and alpha["reason"] is None
+    assert [role for _, role, uid, _ in calls(fake) if uid == "alpha"] == ["worker"]
+    assert summary["integration"]["merged"] == ["beta"] and beta["settled"]
+    assert summary["integration"]["no_change"] == ["alpha"] and summary["integration"]["unmerged"] == []
+    assert "1 merged, 1 no-change" in (run_dir / "summary.md").read_text()
+    decision = cli.Stats().decision(progress["units"]["alpha"]["decision_id"])
+    assert decision["outcome_events"] == ["no-change"] and decision["final_score"] is None
+    assert not decision["impression_recorded"]
+    [settle] = settles
+    assert settle[settle.index("--weight") + 1] == "1.0"
+    counts = cli._build_router().observed_counts("coding:implement", "moderate")
+    assert counts["claude-work"] == pytest.approx((1, 0))
+
+
+def test_swarm_leaves_credit_pending_until_ultra_grades_the_build(repo, fake, monkeypatch):
+    # Arrange: interrupt before integration can produce a grade.
+    write_plan(fake, plan([dict(row, shape="coding:implement") for row in two_units()]))
+
+    def interrupt(*args):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(ultra, "_integrate", interrupt)
+
+    # Act
+    rc = run_ultra("Create two files", repo=repo)
+
+    # Assert: never leave a positive trial, a stale accepted event or an example in memory.
+    assert rc == 130
+    decisions = cli.Stats().decisions()
+    assert len(decisions) == 2
+    assert all(d["final_score"] is None and d["outcome_events"] == ["completed"] for d in decisions)
+    assert [row["score"] for row in cli.TaskMemory().rows()] == [None, None]
+    counts = cli._build_router().observed_counts("coding:implement", "moderate")
+    assert counts["claude-work"] == pytest.approx((0, 1))
 
 
 def test_fix_loop_stops_after_two_passes_and_escalates_the_fixer(repo, fake):
@@ -315,10 +378,11 @@ def test_fix_loop_stops_after_two_passes_and_escalates_the_fixer(repo, fake):
     assert progress["units"]["alpha"]["fixers"] == ["claude-work", "codex"]
 
 
-def test_failed_check_gets_fixed_from_the_task_brief(repo, fake):
+@pytest.mark.parametrize("tier", ["trivial", "hard"])
+def test_failed_check_gets_fixed_from_the_task_brief_and_reviewed(repo, fake, tier):
     # Arrange: beta's worker writes nothing, so its check fails; its brief says what a fix writes.
     units = [unit("alpha", touches=["alpha.txt"], write="alpha.txt alpha"),
-             unit("beta", touches=["beta.txt"], fix="beta.txt beta")]
+             unit("beta", touches=["beta.txt"], fix="beta.txt beta", tier=tier)]
     write_plan(fake, plan(units))
     # Act
     rc = run_ultra("Create two files", repo=str(repo), host="claude")
@@ -326,6 +390,75 @@ def test_failed_check_gets_fixed_from_the_task_brief(repo, fake):
     summary, _ = latest_run()
     beta = next(row for row in summary["units"] if row["id"] == "beta")
     assert rc == 0 and beta["state"] == "merged" and beta["fix_passes"] == 1
+    assert beta["reviewer"] == "codex"
+    assert [role for _, role, who, _ in calls(fake) if who == "beta"] == ["worker", "fixer", "reviewer"]
+
+
+def test_failed_re_review_blocks_integration_and_credit(repo, fake):
+    # Arrange: the reviewer crashes only when it sees the repaired branch tip.
+    write_plan(fake, plan(two_units(), goal_check="bash tests/passes.sh"))
+    (fake / "findings-alpha.json").write_text(json.dumps([
+        {"title": "bug", "severity": "high", "detail": "ultra-fake: fix alpha.txt fixed",
+         "repro": "bash tests/repro_alpha.sh"}]))
+    script = fake / "fake-openai"
+    script.write_text(script.read_text().replace('  findings=', '  grep -qs fixed alpha.txt && exit 1\n  findings='))
+
+    # Act
+    rc = run_ultra("Create two files", repo=repo)
+
+    # Assert: a passing goal check on the other unit cannot clear alpha.
+    summary, run_dir = latest_run()
+    alpha = json.loads((run_dir / "progress.json").read_text())["units"]["alpha"]
+    assert rc == 1 and summary["integration"]["merged"] == ["beta"]
+    assert alpha["state"] == "review failed" and "reviewer exited 1" in alpha["reason"]
+    assert alpha["prior_reviews"][0]["confirmed"][0]["title"] == "bug"
+    decision = cli.Stats().decision(alpha["decision_id"])
+    assert decision["final_score"] == 0 and "accepted" not in decision["outcome_events"]
+
+
+def test_fresh_review_can_use_only_the_remaining_fix_budget(repo, fake):
+    # Arrange: the first fix passes the check but exposes a defect to the reviewer.
+    alpha = unit("alpha", touches=["alpha.txt"], fix="alpha.txt broken")
+    write_plan(fake, plan([alpha, two_units()[1]]))
+    (fake / "findings-alpha.json").write_text(json.dumps([
+        {"title": "wrong content", "severity": "high", "detail": "ultra-fake: fix alpha.txt fixed",
+         "repro": "bash tests/repro_alpha.sh"}]))
+
+    # Act
+    rc = run_ultra("Create two files", repo=repo)
+
+    # Assert: the second fixer is Codex, so its repair must go to another reviewer.
+    summary, _ = latest_run()
+    alpha = summary["units"][0]
+    assert rc == 0 and alpha["fix_passes"] == 2 and alpha["reviewer"] == "claude-work"
+    assert [role for _, role, who, _ in calls(fake) if who == "alpha"] == [
+        "worker", "fixer", "reviewer", "fixer", "reviewer"]
+    assert cli.Stats().decisions()[0]["final_score"] == 0.4
+
+
+def test_new_confirmed_bug_at_final_review_blocks_merge(repo, fake):
+    # Arrange: the first repair makes the check pass, the second resolves a confirmed bug.
+    alpha = unit("alpha", touches=["alpha.txt"], fix="alpha.txt broken")
+    write_plan(fake, plan([alpha, two_units()[1]], goal_check="bash tests/passes.sh"))
+    (fake / "findings-alpha.json").write_text(json.dumps([
+        {"title": "wrong content", "severity": "high", "detail": "ultra-fake: fix alpha.txt fixed",
+         "repro": "bash tests/repro_alpha.sh"}]))
+    (fake / "last-review.json").write_text(json.dumps([
+        {"title": "new defect", "severity": "high", "detail": "still broken",
+         "repro": "bash tests/fails_goal.sh"}]))
+    script = fake / "fake-anthropic"
+    script.write_text(script.read_text().replace('findings-$unit.json', 'last-review.json'))
+
+    # Act
+    rc = run_ultra("Create two files", repo=repo)
+
+    # Assert
+    summary, _ = latest_run()
+    alpha = summary["units"][0]
+    assert rc == 1 and summary["integration"]["merged"] == ["beta"]
+    assert alpha["fix_passes"] == 2 and alpha["confirmed_findings"] == 2
+    assert alpha["state"] == "failed" and "confirmed finding" in alpha["reason"]
+    assert cli.Stats().decisions()[0]["final_score"] == 0
 
 
 def test_conflicting_units_are_marked_conflict(repo, fake):
@@ -348,7 +481,8 @@ def test_conflicting_units_are_marked_conflict(repo, fake):
 
 def test_failing_goal_check_gets_one_integration_fix_pass_then_exit_1(repo, fake):
     # Arrange
-    write_plan(fake, plan(two_units(), goal_check="bash tests/fails_goal.sh"))
+    workers = [dict(row, shape="coding:implement") for row in two_units()]
+    write_plan(fake, plan(workers, goal_check="bash tests/fails_goal.sh"))
     # Act
     rc = run_ultra("Create two files", repo=str(repo), host="claude")
     # Assert
@@ -359,6 +493,12 @@ def test_failing_goal_check_gets_one_integration_fix_pass_then_exit_1(repo, fake
     assert [who for _, role, who, _ in calls(fake) if role == "fixer"] == ["integration"]
     assert "FAILED (exit 1)" in (run_dir / "summary.md").read_text()
     assert all(row["state"] == "merged" for row in summary["units"])
+    decisions = cli.Stats().decisions()
+    assert len(decisions) == 2 and all(row["abandoned"] and row["final_score"] == 0 for row in decisions)
+    assert all("accepted" not in row["outcome_events"] for row in decisions)
+    assert [row["score"] for row in cli.TaskMemory().rows()] == [0, 0]
+    counts = cli._build_router().observed_counts("coding:implement", "moderate")
+    assert counts["claude-work"] == pytest.approx((0, 1))
 
 
 def test_plan_only_writes_nothing_to_the_repo(repo, fake, capsys):

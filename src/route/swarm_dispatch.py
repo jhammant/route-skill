@@ -139,6 +139,8 @@ def load_manifest(source: str | Path | dict) -> dict:
     base = _git(repo, "rev-parse", "--verify", f"{manifest['base']}^{{commit}}")
     if base.returncode:
         raise ValueError(f"swarm base is not a commit: {manifest['base']}")
+    # Create and compare every unit against the same commit, even if HEAD moves during the run.
+    manifest["base"] = base.stdout.strip()
     manifest["repo"] = str(repo)
     manifest["slug"] = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:32].rstrip("-") or "swarm"
     return manifest
@@ -409,6 +411,20 @@ def _acceptance_check(a: Assignment, worktree: Path, output, timeout: float,
         return 1
 
 
+def has_result_commit(worktree: Path, base_sha: str) -> bool:
+    """A clean tree can mean either a worker-made commit or no work at all."""
+    head = _git(worktree, "rev-parse", "--verify", "HEAD")
+    head.check_returncode()
+    return head.stdout.strip() != base_sha
+
+
+def worker_state(agent_rc: int, check_rc: int, committed: bool, commit_error: str | None = None) -> str:
+    """Only a successful worker and check can establish that no change was needed."""
+    if agent_rc != 0 or check_rc != 0 or commit_error:
+        return "failed"
+    return "accepted" if committed else "no-change"
+
+
 def _run_unit(a: Assignment, manifest: dict, directory: Path, args: argparse.Namespace,
               semaphore: threading.Semaphore, brief: str, argv: list[str], env: dict,
               address: str | None, cancel: Cancellation, live_status: SwarmStatus) -> dict:
@@ -426,8 +442,7 @@ def _run_unit(a: Assignment, manifest: dict, directory: Path, args: argparse.Nam
         return {}
 
     def capped_result(record: dict, agent_rc: int | None, note: str) -> dict:
-        # The arm is at a usage cap: nothing was built, so nothing is checked (a check that
-        # already passes at the base would "accept" an empty unit) and nothing is committed.
+        # No worker ran to completion. Keep the cap distinct from a successful no-change check.
         capped = {key: record.get(key) for key in ("model", "window", "resets_at", "resets", "message", "keys")}
         with log.open("a", encoding="utf-8") as output:
             output.write(f"\n{note}\n")
@@ -439,7 +454,7 @@ def _run_unit(a: Assignment, manifest: dict, directory: Path, args: argparse.Nam
         return {"id": identity, "decision_id": a.plan["decision_id"], "arm": a.arm, "why": a.plan["why"],
                 "shape": a.plan["shape"], "tier": a.plan["tier"], "address": address,
                 "branch": branch_name(manifest, identity), "worktree": str(worktree), "agent_rc": agent_rc,
-                "accepted": False, "wall_clock_s": wall_clock, "log": str(log), "committed": False,
+                "state": "failed", "accepted": False, "wall_clock_s": wall_clock, "log": str(log), "committed": False,
                 "capped": capped}
 
     with semaphore:
@@ -481,7 +496,6 @@ def _run_unit(a: Assignment, manifest: dict, directory: Path, args: argparse.Nam
             agent_rc = 124
         if cancel.requested.is_set():
             return cancelled(130)
-        accepted = check_rc == 0 and agent_rc != 124
         committed, commit_error = False, None
         try:
             status = _git(worktree, "status", "--porcelain")
@@ -497,46 +511,58 @@ def _run_unit(a: Assignment, manifest: dict, directory: Path, args: argparse.Nam
                     with log.open("a", encoding="utf-8") as output:
                         output.write(commit.stdout + commit.stderr)
             else:
-                # The delegate may already have committed its result.
-                head = _git(worktree, "rev-parse", "HEAD")
-                base = _git(Path(manifest["repo"]), "rev-parse", manifest["base"])
-                committed = head.returncode == base.returncode == 0 and head.stdout != base.stdout
+                committed = has_result_commit(worktree, manifest["base"])
+        except subprocess.CalledProcessError:
+            commit_error = "git could not verify the result"
         except OSError:
             commit_error = "git could not record the result"
+        state = worker_state(agent_rc, check_rc, committed, commit_error)
         result = {"id": identity, "decision_id": a.plan["decision_id"], "arm": a.arm,
                   "why": a.plan["why"], "shape": a.plan["shape"], "tier": a.plan["tier"],
                   "address": address, "branch": branch_name(manifest, identity),
-                  "worktree": str(worktree), "agent_rc": agent_rc, "accepted": accepted,
+                  "worktree": str(worktree), "agent_rc": agent_rc, "state": state, "accepted": state == "accepted",
                   "wall_clock_s": round(time.monotonic() - started, 2), "log": str(log),
                   "committed": committed}
         if commit_error:
             result["commit_error"] = commit_error
-        live_status.unit(identity, state="accepted" if accepted else "failed", pid=None,
+        live_status.unit(identity, state=state, pid=None,
                          agent_rc=agent_rc, wall_clock_s=result["wall_clock_s"], finished_at=utc_now())
-        print(f"swarm: {identity} finishes on {a.arm}: {'accepted' if accepted else 'failed'} "
+        print(f"swarm: {identity} finishes on {a.arm}: {state} "
               f"(agent exit {agent_rc})" + (f"; {commit_error}" if commit_error else ""), flush=True)
         return result
 
 
-def _settle(assignments: list[Assignment], results: list[dict], swarm_id: str) -> list[dict]:
+def _settle(assignments: list[Assignment], results: list[dict], swarm_id: str, *,
+            defer_acceptance: bool = False) -> list[dict]:
     router = cli._build_router()  # Reload after delegates finish.
     groups = defaultdict(list)
     for result in results:
-        # A usage cap says nothing about how good the arm is: it is no trial, and no failure.
-        if not result.get("capped"):
+        # Neither usage caps nor unchanged units belong in the trial's denominator.
+        if not result.get("capped") and result.get("state") != "no-change":
             groups[result["shape"], result["tier"], result["arm"]].append(result)
     outcomes = []
     for (shape, tier, arm), group in groups.items():
         # Pins and preview plans did not persist seeds; seed without a trial.
         router.select(shape, tier, [arm], record_impression=False)
+        if defer_acceptance:
+            # Ultra owns the final grades. Reserve one shared trial, without
+            # writing a reward or an accepted event that could outlive a failed build.
+            router.record_impression(shape, tier, arm, by=1)
+            continue
         total, accepted = len(group), sum(row["accepted"] for row in group)
         fraction = record_swarm_outcome(router, shape, tier, arm, total, accepted, stats=None)
         outcomes.append(dict(shape=shape, tier=tier, arm=arm, total=total, accepted=accepted, fraction=fraction))
     stats, memory = Stats(), TaskMemory()
     for a, result in zip(assignments, results):
-        if result.get("capped"):
-            stats.annotate(a.plan["decision_id"], swarm=swarm_id, events=["capped"],
+        if result.get("capped") or result.get("state") == "no-change":
+            event = "capped" if result.get("capped") else "no-change"
+            stats.annotate(a.plan["decision_id"], swarm=swarm_id, events=[event],
                            impression_recorded=False, wall_clock_s=result["wall_clock_s"])
+            continue
+        if defer_acceptance:
+            stats.annotate(a.plan["decision_id"], swarm=swarm_id, impression_recorded=True,
+                           events=["completed"] if result["agent_rc"] == 0 else [],
+                           wall_clock_s=result["wall_clock_s"])
             continue
         score = float(result["accepted"])
         events = ["accepted", "verified"] if result["accepted"] else ["failed"]
@@ -570,10 +596,10 @@ class SwarmRun:
 
 
 def _run_swarm(manifest: dict, args: argparse.Namespace, quota: dict, assignments: list[Assignment],
-               held: list[dict], *, print_summary: bool) -> tuple[dict | None, str, int]:
+               held: list[dict], *, print_summary: bool, defer_acceptance: bool = False) -> SwarmRun:
     """Dispatch, check, commit and settle every assignment; one implementation for CLI and API.
 
-    Returns ``(summary, final_state, exit_code)``: the summary is None when the run
+    Returns a ``SwarmRun``. Its summary is None when the run
     never produced one (setup failure, interrupt), and ``final_state`` is what the
     live status was closed with. Problems are printed, never raised, so both callers
     see the same log and only differ in how they report the end state; ``error``
@@ -664,7 +690,7 @@ def _run_swarm(manifest: dict, args: argparse.Namespace, quota: dict, assignment
         if poller:
             poller.stop()
         results = [results_by_id[a.unit["id"]] for a in assignments]
-        outcomes = _settle(assignments, results, swarm_id)
+        outcomes = _settle(assignments, results, swarm_id, defer_acceptance=defer_acceptance)
         report = {"swarm_id": swarm_id, "name": manifest["name"], "units": results, "held": held,
                   "outcomes": outcomes, "channel_messages": poller.count if poller else 0,
                   "channel_log": str(directory / "channel.jsonl") if poller else None,
@@ -674,7 +700,7 @@ def _run_swarm(manifest: dict, args: argparse.Namespace, quota: dict, assignment
         if print_summary:
             print(json.dumps(summary, indent=2), flush=True)
             _print_next_arms(assignments, results)
-        exit_code = 0 if all(row["accepted"] for row in results) else 1
+        exit_code = 0 if all(row["accepted"] or row.get("state") == "no-change" for row in results) else 1
         final_state = "done" if exit_code == 0 else "failed"
     except KeyboardInterrupt:
         final_state, exit_code = "interrupted", 130
@@ -707,7 +733,7 @@ def _run_swarm(manifest: dict, args: argparse.Namespace, quota: dict, assignment
 
 def _print_next_arms(assignments: list[Assignment], results: list[dict]) -> None:
     for a, result in zip(assignments, results):
-        if result["accepted"]:
+        if result["accepted"] or result.get("state") == "no-change":
             continue
         if result.get("capped"):
             print(f"swarm: {a.unit['id']}: {caps.describe({**result['capped'], 'arm': a.arm})}; "
@@ -738,10 +764,12 @@ def run_swarm(args: argparse.Namespace, *, auto: bool) -> int:
 
 def run_swarm_manifest(manifest: dict | str | Path, *, host: str = "claude", max_parallel: int = 4,
                        unit_timeout: int = 3600, check_timeout: int = 600, no_amail: bool = False,
-                       no_quota: bool = False, allow_network: bool = False, ttl: int = 120) -> dict:
+                       no_quota: bool = False, allow_network: bool = False, ttl: int = 120,
+                       defer_acceptance: bool = False) -> dict:
     """Run a swarm from code, with no prompt, and hand back what summary.json holds.
 
-    ``route ultra`` drives swarms this way. Anything that breaks the run itself
+    With ``defer_acceptance``, the caller grades the shared trial after review
+    and integration, as ``route ultra`` does. Anything that breaks the run itself
     (setup, persisting the summary, channel teardown) is a RuntimeError carrying
     the printed reason, so a summary is only ever returned once it is on disk;
     units failing their checks are an ordinary result. An interrupt propagates,
@@ -760,7 +788,8 @@ def run_swarm_manifest(manifest: dict | str | Path, *, host: str = "claude", max
     quota = {} if no_quota else cli.fetch_quota()
     assignments, held = assign_units(loaded, args, quota)
     _print_assignments(assignments, held)
-    run = _run_swarm(loaded, args, quota, assignments, held, print_summary=False)
+    run = _run_swarm(loaded, args, quota, assignments, held, print_summary=False,
+                     defer_acceptance=defer_acceptance)
     if run.final_state == "interrupted":
         raise KeyboardInterrupt
     if run.error is not None:

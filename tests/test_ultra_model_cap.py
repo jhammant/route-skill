@@ -284,6 +284,42 @@ def test_a_capped_worker_is_rebuilt_on_the_next_arm_and_not_graded(repo, fake, m
     assert [event["role"] for event in summary["quota_events"]] == ["worker", "worker"]
 
 
+@pytest.mark.parametrize("self_commit", [False, True])
+def test_clean_rebuild_needs_a_result_commit_to_merge(repo, fake, monkeypatch, self_commit):  # noqa: F811
+    # Arrange
+    unit = build.unit("alpha", touches=["alpha.txt"], tier="hard", check="bash tests/passes.sh")
+    unit["shape"] = "coding:implement"
+    if self_commit:
+        unit["task"] += " ultra-fake: write alpha.txt alpha ultra-fake: selfcommit tests/check_alpha.sh"
+    build.write_plan(fake, build.plan([unit], goal_check="bash tests/passes.sh"))
+    cap(fake, "fake-fable", FABLE_LIMIT, role="worker")
+    settles = build.settle_recorder(monkeypatch)
+
+    # Act
+    rc = run_ultra("Create one file", repo=str(repo), host="claude")
+
+    # Assert
+    summary, run_dir = build.latest_run()
+    progress = json.loads((run_dir / "progress.json").read_text())
+    assert rc == 0 and summary["integration"]["goal_check_passed"]
+    [row] = summary["units"]
+    assert row["arm"] == "claude-work" and row["rebuilt_after_cap"] == "claude-work-fable"
+    assert settles == [] and row["settled"] is False
+    decision = cli.Stats().decision(progress["units"]["alpha"]["decision_id"])
+    assert decision["outcome_events"] == ["capped"] and decision["final_score"] is None
+    assert not decision["impression_recorded"]
+    assert not cli._build_router().observed_counts("coding:implement", "hard")
+    if self_commit:
+        assert row["state"] == "merged" and summary["integration"]["merged"] == ["alpha"]
+        assert build.git(repo, "show", f"ultra/{summary['run_id']}:alpha.txt").strip() == "alpha"
+    else:
+        assert row["state"] == progress["units"]["alpha"]["state"] == "no-change"
+        assert row["reviewer"] is None and row["fix_passes"] == 0 and row["reason"] is None
+        assert summary["integration"]["merged"] == summary["integration"]["unmerged"] == []
+        assert summary["integration"]["no_change"] == ["alpha"] and summary["merge_command"] is None
+        assert "0 merged, 1 no-change" in (run_dir / "summary.md").read_text()
+
+
 def test_a_capped_worker_with_no_arm_left_fails_its_unit_with_the_reason(repo, fake, capsys):  # noqa: F811
     # Arrange: a run pinned to Fable, which plans and then runs out.
     build.write_plan(fake, build.plan(build.two_units()))
@@ -346,11 +382,35 @@ def test_a_failed_worker_whose_transcript_ends_on_the_project_s_own_429_is_not_c
     build.write_plan(fake, build.plan(build.two_units()))
     # Act
     rc = run_ultra("Create two files", repo=str(repo), host="claude", pin=("claude-work",))
-    # Assert: the acceptance check decided, as for any worker that exits non-zero.
-    assert_built_with_no_cap_on_record(rc, fake, repo, capsys.readouterr().err)
+    # Assert: failed execution is neither a quota event nor an acceptable build.
+    summary, _ = build.latest_run()
+    assert rc == 1 and summary["integration"]["merged"] == []
+    assert all(unit["reason"] == "worker exited 1" for unit in summary["units"])
+    assert summary["quota_events"] == [] and "limit" not in capsys.readouterr().err
+    assert not caps.caps_path().exists() and caps.active_caps() == []
+    swarm = json.loads((swarm_dispatch.swarm_dir(summary["run_id"]) / "summary.json").read_text())
+    assert all(not row["accepted"] and not row.get("capped") for row in swarm["units"])
 
 
 # -- reviewer and fixer ----------------------------------------------------------
+
+def test_all_reviewers_capped_blocks_merge_and_credit(repo, fake):  # noqa: F811
+    # Arrange
+    build.write_plan(fake, build.plan(build.two_units(), goal_check="bash tests/passes.sh"))
+    cap(fake, "fake-openai", CODEX_LIMIT, role="reviewer")
+    cap(fake, "fake-fable", FABLE_LIMIT, role="reviewer")
+
+    # Act
+    rc = run_ultra("Create two files", repo=repo, pin=("claude-work",), max_parallel=1)
+
+    # Assert
+    summary, _ = build.latest_run()
+    assert rc == 1 and summary["integration"]["merged"] == []
+    assert all(unit["state"] == "review failed" and "no reviewer with quota" in unit["reason"]
+               for unit in summary["units"])
+    assert all(row["final_score"] == 0 and "accepted" not in row["outcome_events"]
+               for row in cli.Stats().decisions())
+
 
 def test_a_capped_reviewer_hands_the_review_to_the_next_arm(repo, fake, capsys):  # noqa: F811
     # Arrange: Opus builds; Codex, the cross-family reviewer, is at its cap.
@@ -479,3 +539,22 @@ def test_a_capped_team_verifier_hands_its_vote_to_another_arm(research_fake, cap
     assert {event["role"] for event in summary["quota_events"]} == {"verifier"}
     assert "- Quota events:\n  - codex hit its usage limit (resets Nov 26 09:00); verifying C" in text
     assert "on claude-work (Opus) instead" in capsys.readouterr().err
+
+
+def test_caps_during_verification_mark_the_actual_panel_reduced(research_fake):
+    # Arrange: two families can analyse, but only one can deliver votes.
+    fake_dir = research_fake(team.FAKE_ARM)
+    team.write_layouts()
+    team.standard_analyses(fake_dir)
+    cap(fake_dir, "codex", CODEX_LIMIT, role="verifier")
+
+    # Act
+    rc = team.run_team(team.QUESTION, layout="site-check", intensity="full", rounds=0)
+
+    # Assert: the family labels reflect the replacements, even on a Codex claim.
+    summary, run_dir = team.latest_run()
+    assert rc == 0 and "reduced-independence" in (run_dir / "summary.md").read_text()
+    for claim in summary["claims"]:
+        assert claim["independence"] == "reduced-independence"
+        assert [v["arm"] for v in claim["verdicts"]] == ["claude-work"] * 3
+        assert {v["family"] for v in claim["verdicts"]} == {"anthropic"}

@@ -1,6 +1,7 @@
 """Tests for the /ultra-progress diagram (skill-ultra-progress/ultra_progress.py)."""
 import importlib.util
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -152,12 +153,18 @@ def write_run(tmp_path, monkeypatch, progress, swarm_units=(), logs=None):
     """A run under a throwaway state dir and HOME: progress.json, swarm status, run logs."""
     monkeypatch.setenv("ROUTE_STATE_DIR", str(tmp_path))
     monkeypatch.setenv("HOME", str(tmp_path))
+    # Keep the sample run one hour old so its header width doesn't depend on the date of the test.
+    monkeypatch.setattr(up, "now", lambda: up.parse_time("2026-11-06T23:00:00Z"))
     progress = {"run_id": RUN_ID, "goal": "Build it. More detail.", "started_at": "2026-11-06T22:00:00Z",
                 "planner": "claude-work-fable", **progress}
     run = tmp_path / "ultra" / RUN_ID
     (run / "logs").mkdir(parents=True)
+    # The narrator uses a log's mtime when there is no transcript.
+    logged_at = up.parse_time("2026-11-06T22:15:00Z").timestamp()
     for name, text in {"plan-1.log": "the plan", **(logs or {})}.items():
-        (run / "logs" / name).write_text(text, encoding="utf-8")
+        log = run / "logs" / name
+        log.write_text(text, encoding="utf-8")
+        os.utime(log, (logged_at, logged_at))
     swarm = tmp_path / "swarms" / RUN_ID
     rows = []
     for row in swarm_units:
@@ -301,6 +308,29 @@ def test_fixing_run_queues_fixers_for_confirmed_bugs_and_failed_checks(tmp_path,
     assert [ph["state"] for ph in m["phases"]] == ["done", "done", "done", "active", "pending"]
     assert fix["summary"] == "0/3 · 1 running · 2 queued · 700 tokens"
     assert m["totals"]["queued"] == 2 and m["log"][-1] == "u1 fix pass 1 by fable · work"
+
+
+@pytest.mark.parametrize(("unit_state", "swarm_state"), [("planned", "no-change"), ("no-change", "failed")])
+def test_no_change_skips_later_stages_even_after_a_cap(tmp_path, monkeypatch, unit_state, swarm_state):
+    # Arrange
+    finished = unit_state == "no-change"
+    progress = {"state": "done" if finished else "running", "units": {"alpha": unit("alpha", unit_state)}}
+    if finished:
+        progress["integration"] = {"branch": f"ultra/{RUN_ID}", "goal_check_passed": True, "goal_check_rc": 0}
+    write_run(tmp_path, monkeypatch, progress, [{"id": "alpha", "state": swarm_state}])
+
+    # Act
+    m = up.collect(up.find_run(None))
+
+    # Assert
+    worker = agents(m["phases"][1])["alpha · worker"]
+    assert (worker["state"], worker["note"]) == ("done", "no-change")
+    assert m["totals"]["queued"] == 0 and "alpha no-change" in m["log"]
+    assert dict(m["units"][0]["cells"]) == {
+        "build": "done", "check": "done", "review": "skipped", "fix": "skipped", "merge": "skipped"}
+    if finished:
+        assert "0/1 merged, 1 no-change" in m["phases"][4]["summary"]
+        assert "0/1 merged, 1 no-change" in m["log"][-1]
 
 
 def test_finished_run_has_no_queued_agents_and_says_where_it_merged(tmp_path, monkeypatch):

@@ -376,6 +376,8 @@ def unit_lane(unit: dict, swarm_unit: dict, progress: dict) -> tuple[list[tuple[
 
     if pstate == "held":
         return [(k, "held") for k in LANE], f"held: {reason}" if reason else "held"
+    if "no-change" in (pstate, sstate):
+        return [(k, "done" if k in ("build", "check") else "skipped") for k in LANE], "no-change"
     if pstate == "planned":
         if sstate == "checking":
             upto("check", "active")
@@ -872,8 +874,11 @@ def build_phases(m: dict) -> list[dict]:
         reason = unit.get("reason") or ""
 
         worker = next((a for a in u["agents"] if a["role"] == "worker"), {})
+        unchanged = "no-change" in (pstate, sstate)
         if pstate == "held":
             st, note = "skipped", "held: " + (reason or "no model had quota")
+        elif unchanged:
+            st, note = "done", "no-change"
         elif sstate in ("running", "checking"):
             st, note = "active", "running its check" if sstate == "checking" else "building"
         elif sstate == "failed" or (pstate == "failed" and not sstate):
@@ -889,6 +894,8 @@ def build_phases(m: dict) -> list[dict]:
         add("Build", f"{uid} · worker", uid, "worker", worker.get("arm") or unit.get("arm") or su.get("arm"), st, worker,
             note, start=su.get("started_at"), end=su.get("finished_at"),
             idle=sstate == "checking")
+        if unchanged:
+            continue
 
         review = unit.get("review") or {}
         confirmed = review.get("confirmed") or []
@@ -1076,6 +1083,12 @@ def _counts(agents: list[dict]) -> list[str]:
     return parts
 
 
+def _merge_counts(units) -> str:
+    merged = sum(u["unit"].get("state") == "merged" for u in units)
+    unchanged = sum(u["unit"].get("state") == "no-change" for u in units)
+    return f"{merged}/{len(units)} merged" + (f", {unchanged} no-change" if unchanged else "")
+
+
 def _phase_brief(title: str, state: str, agents: list[dict], m: dict) -> str:
     """'2/3 · 1 running · 3 confirmed bugs': the phase's summary, without its tokens."""
     counted = [a for a in agents if a["state"] != "skipped"]
@@ -1098,7 +1111,7 @@ def _phase_brief(title: str, state: str, agents: list[dict], m: dict) -> str:
         p = m["progress"]
         integration = p.get("integration") or {}
         if integration.get("branch"):
-            parts.append(f"{sum(u['unit'].get('state') == 'merged' for u in units)}/{len(units)} merged")
+            parts.append(_merge_counts(units))
         if integration.get("goal_check_rc") is not None:
             parts.append("goal check passed" if integration.get("goal_check_passed") else "goal check failed")
         elif state == "active" and p.get("step"):
@@ -1187,7 +1200,9 @@ def narrate(m: dict, limit: int = 12) -> list[str]:
         if a["state"] in ("queued", "skipped"):
             continue
         add(1, a["_start"], f"{uid} started on {a['model'] or '?'}")
-        if a["state"] == "done":
+        if a["note"] == "no-change":
+            add(1, ended(a), f"{uid} no-change")
+        elif a["state"] == "done":
             check = units[uid]["check"]
             add(1, ended(a), f"{uid} built and passed its check" + (f" ({check})" if check else ""))
         elif a["state"] == "failed":
@@ -1240,14 +1255,14 @@ def narrate(m: dict, limit: int = 12) -> list[str]:
     if integration.get("error"):
         add(4, None, integration["error"])
     if m["finished"]:
-        state, merged = p.get("state"), sum(u["unit"].get("state") == "merged" for u in units.values())
+        state, counts = p.get("state"), _merge_counts(units.values())
         where = f" on {integration['branch']}" if integration.get("branch") else ""
         if state == "done":
-            add(5, None, f"run finished: {merged}/{len(units)} merged{where}")
+            add(5, None, f"run finished: {counts}{where}")
         elif state == "planned":
             add(5, None, f"plan only: {plural(len(units), 'unit')} planned, nothing built")
         else:
-            add(5, None, f"run {state}: {merged}/{len(units)} merged{where}"
+            add(5, None, f"run {state}: {counts}{where}"
                 + (f" (exit {p['exit_code']})" if p.get("exit_code") is not None else ""))
     events.sort(key=lambda e: e[:3] if e[0] != 4 else (4, 0.0, e[2]))
     return [e[3] for e in events][-limit:]

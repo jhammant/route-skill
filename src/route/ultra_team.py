@@ -60,7 +60,7 @@ from .ultra_research import (
     trap_sigterm,
     worker_arm,
 )
-from .ultra_select import candidates
+from .ultra_select import candidates, review_independence
 
 try:
     import tomllib
@@ -93,6 +93,7 @@ SEVERITIES = ("blocker", "high", "medium", "low", "info")
 CONFIDENCE = ("high", "medium", "low")
 VERDICTS = ("upheld", "refuted", "uncertain")
 NOT_EXAMINED = "not cross-examined"
+REDUCED_INDEPENDENCE = "reduced-independence"
 MIN_ANALYSTS, MAX_ANALYSTS = 3, 8
 #: Analysts a critic may add per round; more would be a second team, not a gap.
 CRITIC_CAP = 3
@@ -225,6 +226,11 @@ class Claim:
     verdicts: list[dict] = field(default_factory=list)
     examined: bool = False
     independence: str | None = None
+
+    @property
+    def voting_families(self) -> set[str]:
+        """A missing or malformed reply cannot supply an independent vote."""
+        return {row["family"] for row in self.verdicts if row["valid"]}
 
     def to_dict(self) -> dict:
         return {"id": self.id, "text": self.text, "severity": self.severity, "supporters": list(self.supporters),
@@ -690,9 +696,11 @@ def _claim_block(claim: Claim) -> str:
     verdicts = "\n".join(f"  - {row['arm']} ({row['independence']}): {row['verdict']}: {row['reason']}"
                          for row in claim.verdicts) or "  (not cross-examined)"
     fix = f"\nFix offered: {claim.fix}" if claim.fix else ""
+    warning = (f" ({REDUCED_INDEPENDENCE}, fewer than two model families)"
+               if claim.independence == REDUCED_INDEPENDENCE else "")
     return (f"### {claim.id} [{claim.severity}, {claim.verdict or NOT_EXAMINED}] {claim.text}\n\n"
             f"Supporters: {', '.join(claim.supporters)}; confidence {claim.confidence}{fix}\n\n"
-            f"Evidence:\n{evidence}\n\nSources:\n{sources}\n\nVerifiers:\n{verdicts}")
+            f"Evidence:\n{evidence}\n\nSources:\n{sources}\n\nVerifiers{warning}:\n{verdicts}")
 
 
 def synthesis_prompt(question: str, *, title: str, report_shape: str, surviving: list[Claim], refuted: list[Claim],
@@ -869,7 +877,7 @@ def parse_verdict(text: str) -> dict:
     try:
         raw = _json_block(text, VERDICT_BEGIN, VERDICT_END, TeamReportError, "verdict")
     except TeamReportError as exc:
-        return {"verdict": "uncertain", "reason": f"unparseable verdict: {exc}", "sources": []}
+        return {"verdict": "uncertain", "reason": f"unparseable verdict: {exc}", "sources": [], "valid": False}
     verdict, reason, sources = raw.get("verdict"), raw.get("reason"), raw.get("sources")
     problems = []
     if verdict not in VERDICTS:
@@ -879,8 +887,9 @@ def parse_verdict(text: str) -> dict:
     if not isinstance(sources, list) or not all(isinstance(src, dict) for src in sources):
         problems.append("'sources' must be a list of objects")
     if problems:
-        return {"verdict": "uncertain", "reason": "malformed verdict: " + "; ".join(problems), "sources": []}
-    return {"verdict": verdict, "reason": reason.strip(), "sources": [dict(src) for src in sources]}
+        return {"verdict": "uncertain", "reason": "malformed verdict: " + "; ".join(problems),
+                "sources": [], "valid": False}
+    return {"verdict": verdict, "reason": reason.strip(), "sources": [dict(src) for src in sources], "valid": True}
 
 
 def parse_critic(text: str) -> list[Analyst] | None:
@@ -998,7 +1007,7 @@ class _Context:
         return lead_arm("integrator", self.pools, self.quota, host=self.host, allow_lower=self.allow_lower)
 
 
-def _run_verifier(ctx: _Context, claim: Claim, index: int, arm: str, independence: str, author_arm: str | None,
+def _run_verifier(ctx: _Context, claim: Claim, index: int, panel: list[tuple[str, str]], author_arm: str | None,
                   prompt: str, cancel: threading.Event | None = None) -> dict:
     """One verifier on one claim, never retried: an unusable verdict is 'uncertain'.
 
@@ -1007,26 +1016,31 @@ def _run_verifier(ctx: _Context, claim: Claim, index: int, arm: str, independenc
     first choice) and its independence is measured again.
     """
     name = f"{claim.id}-{index}"
-    first = arm
+    first, _ = panel[index - 1]
 
     def again() -> str | None:
-        pairs = _verifier_arms(ctx, author_arm, 1)
-        return pairs[0][0] if pairs else None
+        # Concurrent replacements must see one another's choices for this claim.
+        with ctx.run.lock:
+            others = [arm for i, (arm, _) in enumerate(panel, 1) if i != index]
+            pairs = _verifier_arms(ctx, author_arm, 1, seated=others)
+            if not pairs:
+                return None
+            panel[index - 1] = pairs[0]
+            return pairs[0][0]
 
-    arm, rc, text = dispatch_moving(ctx.run, "verifier", f"verifying {claim.id}", arm, ctx.pools, ctx.host, prompt,
+    arm, rc, text = dispatch_moving(ctx.run, "verifier", f"verifying {claim.id}", first, ctx.pools, ctx.host, prompt,
                                     lambda chosen: ctx.work_dir("verify", name, chosen), f"verify-{name}.log",
                                     VERIFIER_TIMEOUT, ctx.mcp_config, again)
     if arm is None:
-        return {"claim": claim.id, "arm": first, "independence": independence, "verdict": "uncertain",
-                "reason": "no verifier left: usage caps", "sources": []}
-    if arm != first:
-        family = pool_family(ctx.pools[author_arm]) if author_arm in ctx.pools else None
-        independence = "same-family" if pool_family(ctx.pools[arm]) == family else "cross-family"
-    if rc == 124:
-        row = {"verdict": "uncertain", "reason": "verifier timed out", "sources": []}
+        return {"claim": claim.id, "arm": first, "family": None, "independence": "unavailable", "valid": False,
+                "verdict": "uncertain", "reason": "no verifier left: usage caps", "sources": []}
+    if rc != 0:
+        reason = "verifier timed out" if rc == 124 else f"verifier exited {rc}"
+        row = {"verdict": "uncertain", "reason": reason, "sources": [], "valid": False}
     else:
         row = parse_verdict(text)
-    return {"claim": claim.id, "arm": arm, "independence": independence, **row}
+    return {"claim": claim.id, "arm": arm, "family": pool_family(ctx.pools[arm]),
+            "independence": panel[index - 1][1], **row}
 
 
 def _parallel(ctx: _Context, jobs: list[tuple[str, tuple]], worker) -> dict[str, dict]:
@@ -1067,26 +1081,38 @@ def _analyse(ctx: _Context, analysts: list[Analyst], arms: dict[str, str | None]
     return _parallel(ctx, jobs, _run_analyst) if jobs else {}
 
 
-def _verifier_arms(ctx: _Context, author_arm: str | None, count: int) -> list[tuple[str, str]]:
-    """``count`` (arm, independence) pairs: every vote from another family while one has quota.
+def _verifier_arms(ctx: _Context, author_arm: str | None, count: int, *,
+                   seated: tuple[str, ...] | list[str] = ()) -> list[tuple[str, str]]:
+    """Fill a panel or replace a capped voter, keeping at least two families when possible.
 
-    ``author_arm`` is the arm that actually delivered the claim's analysis
-    (a retry may have moved it), so independence is measured against the
-    model that wrote the claim. The author's own family is only a fallback
-    for when no other family is usable: a second Anthropic vote is still an
-    Anthropic vote, so it never fills a slot a cross-family arm could.
+    Each vote's independence is relative to the actual author. The panel's
+    diversity is measured separately, across the arms that answer.
     """
-    family = pool_family(ctx.pools[author_arm]) if author_arm in ctx.pools else None
-    cross = _usable(ctx.pools, ctx.quota, host=ctx.host, allow_lower=ctx.allow_lower,
-                    exclude_families={family} if family else frozenset())
-    if cross:
-        ordered = [(arm, "cross-family") for arm in cross]
-    else:
-        ordered = [(arm, "same-family") for arm in
-                   _usable(ctx.pools, ctx.quota, host=ctx.host, allow_lower=ctx.allow_lower)]
-    if not ordered:
+    usable = _usable(ctx.pools, ctx.quota, host=ctx.host, allow_lower=ctx.allow_lower)
+    if not usable:
         return []
-    return [ordered[index % len(ordered)] for index in range(count)]
+    families = {pool_family(ctx.pools[arm]) for arm in usable}
+    if len(families) == 1 and ctx.allow_lower:
+        # A lower-ranked fallback may be the only eligible second family.
+        usable += _usable(ctx.pools, ctx.quota, host=ctx.host, allow_lower=True, exclude_families=families)
+    independence = {arm: review_independence(author_arm, arm, ctx.pools) if author_arm in ctx.pools else "unknown"
+                    for arm in usable}
+    chosen = list(seated)
+    panel = []
+    for _ in range(count):
+        represented = {pool_family(ctx.pools[arm]) for arm in chosen}
+
+        def preference(arm: str) -> tuple:
+            repeated = pool_family(ctx.pools[arm]) in represented
+            # Reserve a second family before repeating the preferred cross-family vote.
+            # Break ties by the selector's existing rank and quota order.
+            return (len(represented) < 2 and repeated, independence[arm] != "cross-family",
+                    independence[arm] == "self", repeated, chosen.count(arm))
+
+        arm = min(usable, key=preference)
+        chosen.append(arm)
+        panel.append((arm, independence[arm]))
+    return panel
 
 
 def _claim_key(claim: Claim) -> str:
@@ -1130,8 +1156,8 @@ def _examine(ctx: _Context, claims: list[Claim], author_arms: dict[str, str | No
             continue
         pending[claim.id] = claim
         prompt = verifier_prompt(ctx.question, claim, targets=ctx.targets, mcp_names=ctx.mcp_names)
-        for index, (arm, independence) in enumerate(pairs, start=1):
-            jobs.append((f"{claim.id}-{index}", (ctx, claim, index, arm, independence, author_arm, prompt)))
+        for index in range(1, len(pairs) + 1):
+            jobs.append((f"{claim.id}-{index}", (ctx, claim, index, pairs, author_arm, prompt)))
     if jobs:
         ctx.run.step("cross-examining", f"{len(pending)} claim(s), {len(jobs)} verifier run(s)")
         results = _parallel(ctx, jobs, _run_verifier)
@@ -1140,8 +1166,11 @@ def _examine(ctx: _Context, claims: list[Claim], author_arms: dict[str, str | No
     for claim in pending.values():
         claim.verdict = decide_verdict([row["verdict"] for row in claim.verdicts])
         claim.examined = True
-        claim.independence = "cross-family" if claim.verdicts and \
-            all(row["independence"] == "cross-family" for row in claim.verdicts) else "same-family"
+        if ctx.intensity.verifiers > 1:
+            claim.independence = "cross-family" if len(claim.voting_families) >= 2 else REDUCED_INDEPENDENCE
+        else:
+            label = claim.verdicts[0]["independence"]
+            claim.independence = "same-family" if label == "self" else label
         cache[_claim_key(claim)] = claim
 
 
@@ -1225,6 +1254,14 @@ def _summary_md(summary: dict, body: str, claims: list[Claim], session: list[Ana
                 sources: dict[str, list[dict]]) -> str:
     by_verdict = {name: [c for c in claims if c.verdict == name] for name in ("contested", "refuted", NOT_EXAMINED)}
     lines = [body.rstrip(), ""]
+    reduced = [claim for claim in claims if claim.independence == REDUCED_INDEPENDENCE]
+    if reduced:
+        lines += [f"**{REDUCED_INDEPENDENCE}**", ""]
+        for claim in reduced:
+            family = next(iter(claim.voting_families), None)
+            detail = f"Only one model family voted ({family})." if family else "No verifier returned a vote."
+            lines.append(f"- {claim.id} ({claim.verdict}) — {detail}")
+        lines.append("")
     lines += _verdict_section("## Contested", by_verdict["contested"], both_sides=True) + [""]
     lines += _verdict_section("## Refuted", by_verdict["refuted"], both_sides=True) + [""]
     if by_verdict[NOT_EXAMINED]:
@@ -1259,7 +1296,8 @@ def _summary_md(summary: dict, body: str, claims: list[Claim], session: list[Ana
     counts = summary["verdict_counts"]
     lines.append("- Claims: " + ", ".join(f"{count} {name}" for name, count in counts.items())
                  + f"; verifiers per claim: {intensity.get('verifiers')}; independence: "
-                 + f"{independence['cross-family']} cross-family, {independence['same-family']} same-family")
+                 + f"{independence['cross-family']} cross-family, {independence['same-family']} same-family"
+                 + (f", {len(reduced)} {REDUCED_INDEPENDENCE}" if reduced else ""))
     lines.append(f"- Critic rounds run: {summary['critic_rounds']}")
     failed = [f"{row['id']} ({row.get('reason')})" for row in summary["analysts"] if row["state"] == "failed"]
     if failed:

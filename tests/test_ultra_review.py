@@ -104,33 +104,29 @@ def test_fix_prompt_without_check_failure_mentions_only_findings():
 
 # -- parse_findings ------------------------------------------------------------
 
-def test_missing_block_means_no_findings():
-    assert parse_findings("Looks fine to me.") == [] and parse_findings("") == []
-
-
-def test_parse_findings_normalises_entries_and_drops_malformed_ones():
-    text = marked([
-        {"title": "A", "severity": "HIGH", "detail": "d", "repro": "pytest -q tests/a.py"},
-        {"title": "B", "severity": "unknown", "detail": {"k": 1}, "repro": ""},
-        {"title": "C"},
-        {"no": "title"},
-        "string",
-        {"title": " ", "repro": "x"},
-    ])
-    found = parse_findings(text)
-    assert [f.title for f in found] == ["A", "B", "C"]
-    assert found[0] == Finding("A", "high", "d", "pytest -q tests/a.py")
-    assert found[1] == Finding("B", "medium", '{"k": 1}', None)
-    assert found[2] == Finding("C", "medium", "", None)
+@pytest.mark.parametrize("invalid", [
+    "string", {}, {"title": "bug"}, dict(finding().to_dict(), title=" "),
+    dict(finding().to_dict(), detail={}), dict(finding().to_dict(), severity="unknown"),
+    dict(finding().to_dict(), repro=[]), dict(finding().to_dict(), repro=""),
+    {"title": "bug", "detail": "details", "severity": "high"},
+])
+def test_one_malformed_finding_invalidates_the_review(invalid):
+    # Arrange
+    text = marked([finding().to_dict(), invalid])
+    # Act / Assert
+    with pytest.raises(ValueError, match="finding 2"):
+        ultra_review.parse_review(0, text)
 
 
 def test_parse_findings_takes_the_last_block_and_strips_fences():
-    text = marked([{"title": "old"}]) + marked("```json\n" + json.dumps([{"title": "new"}]) + "\n```")
-    assert [f.title for f in parse_findings(text)] == ["new"]
-    assert parse_findings(marked("")) == []
+    text = marked([]) + marked("```json\n" + json.dumps([finding("new", severity="HIGH").to_dict()]) + "\n```")
+    assert parse_findings(text) == [finding("new")]
+    assert parse_findings(marked([])) == []
 
 
 @pytest.mark.parametrize("body,reason", [
+    ("Looks fine to me.", "no ULTRA-FINDINGS-BEGIN"),
+    (marked(""), "not valid JSON"),
     (f"{FINDINGS_BEGIN}\n[]", "no matching"),
     (marked("{broken"), "not valid JSON"),
     (marked({"title": "x"}), "must be a JSON list"),

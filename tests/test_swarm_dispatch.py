@@ -435,10 +435,13 @@ def test_no_change_is_reported_but_excluded_from_the_trial(repo, tmp_path, offli
     assert row["state"] == status["units"][0]["state"] == "no-change"
     assert not row["accepted"] and not row["committed"]
     output = capsys.readouterr().out
-    assert "noop finishes on codex: no-change" in output and "no automatic retry" not in output
+    assert "noop finishes on codex: no-change" in output and "previous_attempt" not in row
     decision = Stats().decision(row["decision_id"])
-    assert decision["outcome_events"] == ["no-change"]
+    assert decision["status"] == "no-change" and decision["outcome_events"] == ["no-change"]
     assert not decision["impression_recorded"] and decision["final_score"] is None
+    assert decision["trial_weight"] == 0
+    assert cli.main(["settle", "--decision", row["decision_id"], "--merged", "--within-swarm",
+                     result["swarm_id"]]) == 2
     assert TaskMemory().rows()[0]["score"] is None
     counts = cli._build_router().observed_counts("coding:implement", "moderate")
     if with_peer:
@@ -484,11 +487,14 @@ def test_outcome_is_one_weighted_trial_and_cannot_be_resettled(repo, tmp_path, o
     assert all(row["swarm"] == result["swarm_id"] and row["impression_recorded"] for row in decisions)
     assert [row["score"] for row in TaskMemory().rows()] == [1.0, 1.0, 0.0]
     for command in (["settle", "--decision", decisions[0]["decision_id"], "--fix-passes", "1"],
-                    ["outcome", "--decision", decisions[0]["decision_id"], "--outcome", "accepted"],
-                    ["outcome", "--shape", "coding:implement", "--tier", "moderate", "--arm", "codex", "--score", "1"]):
+                    ["outcome", "--decision", decisions[0]["decision_id"], "--outcome", "accepted"]):
         assert cli.main(command) == 2
         assert "was settled as part of swarm" in capsys.readouterr().err
     assert cli._build_router().observed_counts("coding:implement", "moderate")["codex"] == counts
+    assert cli.main(["outcome", "--shape", "coding:implement", "--tier", "moderate",
+                     "--arm", "codex", "--score", "1"]) == 0
+    assert Stats().decisions()[:-1] == decisions
+    assert Stats().decisions()[-1]["why"] == "direct"
 
 
 def test_needs_context_is_held_and_never_dispatched(repo, tmp_path, offline):
@@ -960,7 +966,61 @@ def test_plan_only_live_quota_does_not_cache_or_seed(repo, tmp_path, offline, mo
     assert not state_dir().exists()
 
 
-def test_failed_unit_suggests_stronger_eligible_arm_without_retry(repo, tmp_path, offline, monkeypatch, capsys):
+def test_unpinned_no_change_skips_escalation(repo, tmp_path, offline, monkeypatch):
+    # Arrange
+    fake, _ = offline
+    fake.no_change.add("one")
+    monkeypatch.setattr(cli, "_stronger", lambda *args: pytest.fail("no-change tried to escalate"))
+    path = manifest_file(repo, tmp_path, [dict(unit("one"), check="test -f README.md")])
+
+    # Act
+    code = run(path, "--no-amail")
+
+    # Assert
+    assert code == 0 and len(fake.agents) == 1
+    [decision] = Stats().decisions()
+    assert decision["status"] == "no-change" and not decision["escalations"]
+
+
+@pytest.mark.parametrize("retry_changes", [False, True])
+def test_retry_only_earns_credit_for_its_own_commit(repo, tmp_path, offline, monkeypatch, retry_changes):
+    # Arrange a first attempt that commits work but exits 1.
+    fake, _ = offline
+    original_plan = cli.plan_task
+    dispatch = cli._dispatch
+
+    def start_on_kimi(*args, **kwargs):
+        plan, ctx = original_plan(*args, **kwargs)
+        plan["chosen"] = "kimi"
+        return plan, ctx
+
+    def run_attempt(*args, **kwargs):
+        first = kwargs["target"] == "kimi"
+        fake.agent_rc["one"] = 1 if first else 0
+        if not first and retry_changes:
+            (kwargs["cwd"] / "repair.txt").write_text("fixed")
+        return dispatch(*args, **kwargs)
+
+    monkeypatch.setattr(cli, "plan_task", start_on_kimi)
+    monkeypatch.setattr(cli, "_dispatch", run_attempt)
+    path = manifest_file(repo, tmp_path, [unit("one")])
+
+    # Act
+    code = run(path, "--no-amail")
+
+    # Assert
+    result, _ = summary()
+    [row] = result["units"]
+    first, retry = Stats().decisions()
+    assert code == 0 and row["previous_attempt"]["committed"] and first["final_score"] == 0
+    assert retry["parent_id"] == first["decision_id"]
+    assert row["accepted"] == row["committed"] == retry_changes
+    assert row["state"] == ("accepted" if retry_changes else "no-change")
+    assert retry["final_score"] == (1 if retry_changes else None)
+    assert retry["trial_weight"] == int(retry_changes)
+
+
+def test_failed_unit_retries_once_on_stronger_eligible_arm(repo, tmp_path, offline, monkeypatch):
     # Arrange: no pin, so stronger arms remain eligible in this cell.
     fake, _ = offline
     original = cli.plan_task
@@ -972,8 +1032,11 @@ def test_failed_unit_suggests_stronger_eligible_arm_without_retry(repo, tmp_path
     path = manifest_file(repo, tmp_path, [{**unit("one"), "check": "exit 1"}])
     # Act / Assert
     assert run(path, "--no-amail") == 1
-    assert "consider codex next" in capsys.readouterr().out
-    assert len(fake.agents) == 1
+    assert [argv[0] for argv, _ in fake.agents] == ["kimi", "codex"]
+    first, second = Stats().decisions()
+    assert second["parent_id"] == first["decision_id"]
+    assert first["final_score"] == second["final_score"] == 0.0
+    assert first["model"] == "kimi-k2" and second["model"] == "gpt-6-astra"
 
 
 def test_inferred_sensitive_material_also_refuses_network(repo, tmp_path, offline):

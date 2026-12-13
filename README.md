@@ -108,7 +108,7 @@ task text
    ├─▶ 2. VETO       hard gates: must this stay here?            → host, done
    ├─▶ 3. ELIGIBLE   which arms can do this shape at all?
    ├─▶ 4. QUOTA      drop arms with no headroom (quotamax)
-   ├─▶ 5. SELECT     bandit picks among survivors (banditry)
+   ├─▶ 5. SELECT     Thompson sampling among survivors
    ├─▶ 6. DISPATCH   hand to /codex, /kimi, /deepseek, /local-llm, /free-llm, or stay
    └─▶ 7. OUTCOME    record reward, update posterior, maybe escalate
 ```
@@ -140,66 +140,119 @@ task text
    `deepseek` backstop, "quota" is the credit balance: `backstop.low` or
    `available: false` removes it, falling back to the skill's `balance --json`
    when quotamax has no backstop field; `--no-quota` skips the check.
-5. **Select** — `router.py` wraps [banditry](https://github.com/jhammant/banditry):
-   one Thompson-sampling bandit per `route:{shape}:{tier}` cell, Beta priors seeded
-   from the static rule table (`data/priors.toml`): favoured pools start at
-   `Beta(8,2)`, the rest at `Beta(2,8)`. Cold start behaves exactly like the rules;
-   evidence swamps the prior automatically, per cell. **There is no "switch to
-   adaptive" flag — that is the entire reason to use a bandit.**
+5. **Select** — `router.py` draws a sample from each eligible model's Beta
+   distribution for this shape and tier. The starting values come from
+   `priors.toml`, typically `Beta(8,2)` for a favoured arm and `Beta(2,8)`
+   otherwise. Settled results gradually outweigh those starting values.
 6. **Dispatch** — uses each arm's configured command or returns `stay` for the
    current host. Codex can delegate to Claude as described below. Dispatch
    never triggers paid provisioning.
-7. **Outcome** — reward events ranked by the signal hardest to fake: `accepted`
-   (diff kept) > `verified` (tests passed) > `completed` (ran). The dispatch exit
-   code records `completed` or `failed` by itself; `route outcome` adds what only
-   the caller knows, skipping events already on the decision. A `--pool` pin is
-   counted as a trial, so pinned runs are evidence too. Escalation is capped
-   at one hop to the next-stronger eligible arm, and records a *negative* outcome
-   for the arm it leaves behind. Each dispatch is also costed: quotamax usage
-   is snapshotted either side of it and the delta stored on the decision, so
-   `route stats --quota` shows, per arm, quota spent per dispatch and per
-   accepted result next to the accept rate.
+7. **Outcome** — a successful exit records `completed`. Only a grade changes
+   the odds. `route stats --quota` reports the quota measured around each
+   dispatch. Its cost per acceptance uses only acceptances with a measurement.
 
-## Graded feedback — count the rescue work
+## What counts as evidence
 
-Every plan prints a stable `decision_id`. Pass it back after checking the work:
+Every plan prints a `decision_id`, `model` and `effort`. Keep that ID and
+report what happened after checking the work. Choose the line that fits.
 
 ```bash
+route outcome --decision <id> --outcome accepted
+route outcome --decision <id> --outcome tests-passed
+route outcome --decision <id> --outcome review-clean
 route outcome --decision <id> --score 0.7
-route outcome --decision <id> --fix-passes 1
-route outcome --decision <id> --abandoned   # also --rewritten
+route settle --decision <id> --fix-passes 1 --merged
+route settle --decision <id> --abandoned --retry-task "build the parser endpoint"
 ```
 
-A score must be finite and between 0 and 1. It contributes exactly one Beta
-trial: `alpha += score`, `beta += 1 - score`. Fix passes map to 0 → 1.0,
-1 → 0.7, 2 → 0.4, 3 → 0.1, and 4 or more → 0.0. Abandonment or a rewrite
-by the supervising agent earns 0.0 regardless of passes.
+| Signal | Effect on quality |
+| --- | --- |
+| Plan, declined dispatch, stay or `completed` alone | No trial. Pending decisions expire after seven days with no penalty. You can still grade the ID later. |
+| `accepted` by the host alone | Half a successful trial. This doesn't claim a check ran. |
+| `verified`, `tests-passed`, `review-clean`, `checked` (accepted after verification) or `merged` | One successful trial. Report only checks that actually passed. |
+| `failed`, `--abandoned` or `--rewritten` | One failed trial. |
+| `infrastructure`, `capped`, a missing command, timeout or detected quota refusal | No trial. |
 
-Grading replaces that decision's previous reward. It reuses the dispatch's
-trial, supersedes plain `completed`, and repeated identical settlement does
-nothing to the counts. A corrected score applies only the difference. Explicit
-grades remain authoritative if a legacy `accepted` event arrives later.
-`--outcome accepted|verified|completed|failed` still records the same cumulative
-events, skipping events already recorded for the decision. Without an ID,
-`--shape`, `--tier`, and `--arm` address the latest matching decision; with no
-matching decision a manual grade creates a new trial each time.
+A finite `--score` between 0 and 1 adds that much success and the remainder
+as failure. With `--fix-passes`, zero, one, two, three or more passes earn
+1, 0.7, 0.4, 0.1 or 0 respectively. `--merged` keeps the repair penalty.
+A correction replaces the previous contribution for that ID. Verifying a
+host acceptance upgrades its half trial to one. Repeating a grade changes
+nothing. An explicit grade takes precedence over a later acceptance event.
 
-## `route settle` — one line for dispatch callers
+## Direct delegations
+
+**Without `--decision`, every report creates and grades a new decision.**
+Use this form only for work launched outside Route. Save the returned ID
+for corrections. Repeating this form records another delegation.
 
 ```bash
-route --host codex --plan-only "build the parser endpoint"
-# Keep decision_id from the plan; execute and verify the work, then:
-route settle --decision <id> --fix-passes 1 --merged
-route settle --decision <id> --abandoned
+route outcome --shape coding:test --tier hard --arm codex --source codex --effort high --outcome verified
+route outcome --shape coding:implement --tier hard --arm claude-work-fable --source cs --model fable-5.2 --score 1
 ```
 
-`--merged` marks the diff accepted without replacing its quality score with 1.
-`--merged` and `--abandoned` are mutually exclusive. Use the ID when several
-tasks are in flight: settlement attaches to that decision even after later
-plans or dispatches. Plans, declined dispatches, and `stay` decisions are pending;
-they contribute a trial only when dispatched or settled. This also lets a skill
-plan here, dispatch elsewhere, and report the result in one command. Existing
-historical counts are left intact.
+Use the arm and model that actually ran. For example, a `/cs` fallback
+should name the configured fallback arm. By default the source follows
+the arm (`cs` for `claude-work*`). Model and effort default to the pool's
+settings. Use `--model` for the full identity if it differs, and `--effort`
+when the delegate overrode the configured effort. Unspecified effort is
+recorded as `default`. These flags describe a run and do not change it.
+
+## One retry
+
+If an unpinned delegation fails, Route checks eligibility again and tries
+the next stronger eligible arm by configured `strength`. The new arm must
+also have been eligible in the original plan. Privacy, quota and cost gates
+still apply. A pin stays pinned. `auto` runs the retry immediately. `route`
+asks before another delegation. If the host is next, `stay` hands the retry
+back to you. Each attempt gets its own ID. The second points to the first
+through `parent_id`. Use the **last** ID to grade the retry.
+
+For a failure or abandonment reported after the process exits, pass
+`--retry-task` with the original brief from the original working directory.
+Route compares a keyed hash before retrying. It never saves the brief for
+replay. Without it the grade still counts. You can repeat the same command
+with the brief to request the one retry. Retries use the brief alone.
+
+## Model changes and state repair
+
+Evidence belongs to a shape, tier, arm **and** the model name, quantisation
+and version from `pools.toml`. Update those fields when the underlying model
+changes. An upgrade starts from the rule priors, plus any enabled benchmark
+or community priors matching that identity. It inherits zero trials from the
+previous model. Switching back restores the earlier evidence. Similar-task
+memory and federation also keep models separate. Exports use the model
+recorded at the time of the work.
+
+If `pools.toml` omits the model, Route reads Claude's `model` from
+`~/.claude/settings.json` and Kimi's `default_model` from
+`~/.kimi-code/config.toml`. An alias such as `opus` counts as the identity.
+If Route cannot identify the model, it records the decision and grade,
+skips learning, and explains why in `route stats`.
+
+Migration happens on read. Old counts without a model stay in the file as
+legacy history. Their decisions remain readable, including rows without
+IDs. They cannot train a new model or enter an export. No guesses are made
+about missing outcomes. `route stats` shows current models and weighted
+settled observations. `route stats --history` also shows retired and legacy
+counts. A legacy rate is left blank because those counts include ungraded work.
+
+Writers take a shared state-directory lock and replace files atomically.
+An interrupted settlement finishes on the next access. Route warns on
+stderr about impossible counts, including rewards exceeding trials after
+subtracting priors. Route excludes that model in the affected cell until
+repair. If a pin or veto requires it, or no eligible arm remains, Route
+stops before dispatch and asks you to run `route repair`.
+
+```bash
+route stats --history
+route repair
+```
+
+Repair first saves an exact, private `bandits.json.*.bak` beside the original
+and prints its path. It clamps damaged counters to valid bounds and leaves
+healthy cells alone. A second run with no damage makes no backup.
+`route reseed` changes priors only. Neither command can recover lost outcomes.
 
 ## Balance surplus quota and pressure
 
@@ -863,11 +916,11 @@ State lives under `ROUTE_STATE_DIR/swarms/<slug>-<UTC timestamp>/` (normally
 worktrees and `summary.json`. Branches are `swarm/<swarm-id>/<unit-id>`, so rerunning a manifest never collides. Dirty source
 changes are **not** in the worktrees; the command warns before dispatch. Each
 unit's check runs even after a worker error. Acceptance requires a result
-commit and zero exits from both the worker and the check. A timeout sets
-`agent_rc=124`. The swarm commits remaining edits in the unit's worktree.
-A failed commit blocks acceptance and appears in the summary. If both exits
-are zero and the branch is still at the base commit, the status and summary
-show `no-change`. Worktrees remain for review.
+commit and zero exits from both the worker and the check. The swarm commits
+remaining edits in the unit's worktree. A failed commit blocks acceptance
+and appears in the summary. If both exits are zero and the branch is still
+at the base commit, the status and summary show `no-change`. A timeout sets
+`agent_rc=124`. Worktrees remain available for review.
 
 **Watching a swarm:** `status.json` in each swarm directory follows the
 `route-swarm-status/1` contract. It is updated atomically with owner-only
@@ -877,14 +930,17 @@ lists the last 24 hours, newest first; add `--all` for older runs or `--json`
 for raw status records. The text view marks a running swarm with a dead
 coordinator PID as `stopped?`. atc shows swarms live from this file.
 
-Outcomes count **one weighted trial per `(shape, tier, arm)` group**, with
-reward equal to the fraction accepted. Units marked `no-change` are excluded
-from the fraction. A group with only those units records no trial. Graded
-units also get scores in their decisions and task memory. `route outcome` and
-`route settle` refuse to settle them again. The command exits 0 if every
-dispatched unit is accepted or `no-change`, otherwise 1. Failed
-units get a suggestion for the next-stronger eligible arm, with no automatic
-retry. Held units remain the orchestrator's responsibility.
+Attempts sharing a shape, tier, arm and model share one trial equally. The
+reward is the fraction accepted. Usage caps, infrastructure problems such
+as timeouts, and `no-change` results count toward neither successes nor
+failures. Ultra waits for the final goal check before grading the build.
+Route updates each decision and its task memory together.
+
+An unpinned failed unit can retry once in the same worktree on the next
+stronger eligible arm. The summary keeps the first attempt under
+`previous_attempt`. A `no-change` unit skips retries. The command exits 0
+when every dispatched unit finishes accepted or `no-change`, otherwise 1.
+The host handles held units.
 
 Ordinary task plans now include `swarm`: independent-unit cues, an estimated
 unit count and the selected pool's concurrency cap. When `suggested` is true,
@@ -897,15 +953,14 @@ at one; `--no-swarm` suppresses it. These overrides are mutually exclusive.
 
 The router also finds up to five settled tasks of the same shape, across tiers,
 using token Jaccard similarity ≥ 0.25. Only currently selectable arms contribute.
-Each neighbour adds `0.5 * similarity` of its graded success/failure to that
-arm's Beta **for this decision only**. Plans show
-`neighbours: [{arm, score, similarity}]`; the pseudo-counts never persist in the
-bandit and never federate. Legacy `accepted` and `failed` provide scores 1 and 0;
-`completed` and `verified` alone stay pending until final feedback.
+Only matching model identities contribute. Each neighbour adds
+`0.5 × similarity × trial weight` of its success and failure for this draw
+alone. The plan shows the neighbours. Their extra weight never persists in
+the bandit or leaves the machine.
 
 `task-memory.json` under `ROUTE_STATE_DIR` keeps at most 2,000 rows, oldest first
-to be dropped. Rows hold decision ID, normalised token hashes, shape, tier, arm
-and score (null while pending). **All tasks**, including `--sensitive` and
+to be dropped. Rows hold decision ID, normalised token hashes, shape, tier, arm,
+model, weight and score (null while pending). **All tasks**, including `--sensitive` and
 `--private`, use HMAC-SHA256 tokens with a random per-install salt stored in
 `task-memory.salt`; raw text and raw tokens never persist. Hashes and salt are
 local state, not anonymised public data, and are never federation inputs.
@@ -1063,7 +1118,7 @@ route stats                    # per-cell: obs, success rate, prior vs posterior
 route stats --arm codex        # one pool, by shape
 route stats --throughput       # local model performance table
 
-route outcome --shape coding:refactor --tier hard --arm codex --outcome accepted
+route outcome --decision <id> --outcome accepted
 
 route federate export          # what WOULD be shared — prints it, shares nothing
 route federate push --yes      # opt-in contribute (writes a submission file)
@@ -1158,7 +1213,9 @@ The router supports both host agents. Pass `--host codex` or set
 `claude` host. Context-dependent work and exhausted-pool fallbacks stay with
 the current host; provider names and learned statistics remain unchanged.
 
-From a checkout installed into `.venv`:
+Use one installation for planning, execution and settlement in every host.
+Mixing an older editable checkout with a newer CLI can send feedback to
+the wrong decision. For example, if all commands are installed in `.venv`
 
 ```bash
 ./.venv/bin/route --host codex --pool claude "Write tests for src/parser.py"

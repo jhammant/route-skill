@@ -331,7 +331,8 @@ def test_no_change_skips_review_and_merge_and_leaves_full_credit_for_its_peer(re
     assert decision["outcome_events"] == ["no-change"] and decision["final_score"] is None
     assert not decision["impression_recorded"]
     [settle] = settles
-    assert settle[settle.index("--weight") + 1] == "1.0"
+    peer = cli.Stats().decision(settle[settle.index("--decision") + 1])
+    assert peer["swarm_share"] == peer["trial_weight"] == 1.0
     counts = cli._build_router().observed_counts("coding:implement", "moderate")
     assert counts["claude-work"] == pytest.approx((1, 0))
 
@@ -348,14 +349,15 @@ def test_swarm_leaves_credit_pending_until_ultra_grades_the_build(repo, fake, mo
     # Act
     rc = run_ultra("Create two files", repo=repo)
 
-    # Assert: never leave a positive trial, a stale accepted event or an example in memory.
+    # Assert: even an interrupted run leaves no positive or negative evidence.
     assert rc == 130
     decisions = cli.Stats().decisions()
     assert len(decisions) == 2
     assert all(d["final_score"] is None and d["outcome_events"] == ["completed"] for d in decisions)
+    assert all(d["status"] == "pending" and d["swarm_share"] == 0.5 for d in decisions)
+    assert all(not d["impression_recorded"] and d["trial_weight"] == 0 for d in decisions)
     assert [row["score"] for row in cli.TaskMemory().rows()] == [None, None]
-    counts = cli._build_router().observed_counts("coding:implement", "moderate")
-    assert counts["claude-work"] == pytest.approx((0, 1))
+    assert cli._build_router().observed_counts("coding:implement", "moderate") == {}
 
 
 def test_fix_loop_stops_after_two_passes_and_escalates_the_fixer(repo, fake):
@@ -495,6 +497,7 @@ def test_failing_goal_check_gets_one_integration_fix_pass_then_exit_1(repo, fake
     assert all(row["state"] == "merged" for row in summary["units"])
     decisions = cli.Stats().decisions()
     assert len(decisions) == 2 and all(row["abandoned"] and row["final_score"] == 0 for row in decisions)
+    assert all(row["trial_weight"] == row["swarm_share"] == 0.5 for row in decisions)
     assert all("accepted" not in row["outcome_events"] for row in decisions)
     assert [row["score"] for row in cli.TaskMemory().rows()] == [0, 0]
     counts = cli._build_router().observed_counts("coding:implement", "moderate")

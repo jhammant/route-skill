@@ -15,7 +15,7 @@ import threading
 import time
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -23,11 +23,11 @@ from . import caps, cli
 from .complexity import TIERS
 from .eligibility import quota_provider
 from .memory import TaskMemory
-from .pools import STRENGTH_ORDER
+from .outcomes import settle
 from .shapes import SHAPES
 from .stats import Stats
 from .storage import atomic_write, state_dir
-from .swarm import plan_swarm, record_swarm_outcome
+from .swarm import plan_swarm
 from .swarm_channel import Channel, ChannelError, HubPoller, Worker, amail_binary, mcp_runtime, open_channel
 from .swarm_status import SwarmStatus, utc_now
 from .ultra_safety import run_checked
@@ -207,6 +207,8 @@ def assign_units(manifest: dict, args: argparse.Namespace, quota: dict) -> tuple
             plan["why"] += f"+spill:{original}"
         chosen = plan["chosen"]
         ctx.decision.chosen, ctx.decision.why = chosen, plan["why"]
+        ctx.decision.model = plan["model"] = ctx.pools[chosen].model.ident()
+        ctx.decision.effort = plan["effort"] = ctx.pools[chosen].effort
         ctx.template, ctx.task_on_stdin = ctx.pools[chosen].dispatch_for(plan["shape"])
         if chosen == args.host:
             ctx.template = ("claude --print --permission-mode auto {task}" if chosen == "claude"
@@ -466,6 +468,13 @@ def _run_unit(a: Assignment, manifest: dict, directory: Path, args: argparse.Nam
         if standing is not None:
             # A unit ahead of this one met the cap on this arm's window: don't ask again.
             return capped_result(standing, None, "Not started: the arm is at a usage cap, so nothing was built.")
+        # A retry shares the worktree. It cannot claim a commit left by the failed attempt.
+        base_sha = manifest["base"]
+        if a.ctx.decision.parent_id:
+            start = _git(worktree, "rev-parse", "--verify", "HEAD")
+            if start.returncode:
+                raise RuntimeError(f"could not determine starting commit for retry of {identity}")
+            base_sha = start.stdout.strip()
         print(f"swarm: {identity} starts on {a.arm}", flush=True)
         try:
             agent_rc = cli._dispatch(argv, brief, target=a.arm, stdin=a.ctx.task_on_stdin,
@@ -511,7 +520,7 @@ def _run_unit(a: Assignment, manifest: dict, directory: Path, args: argparse.Nam
                     with log.open("a", encoding="utf-8") as output:
                         output.write(commit.stdout + commit.stderr)
             else:
-                committed = has_result_commit(worktree, manifest["base"])
+                committed = has_result_commit(worktree, base_sha)
         except subprocess.CalledProcessError:
             commit_error = "git could not verify the result"
         except OSError:
@@ -522,7 +531,7 @@ def _run_unit(a: Assignment, manifest: dict, directory: Path, args: argparse.Nam
                   "address": address, "branch": branch_name(manifest, identity),
                   "worktree": str(worktree), "agent_rc": agent_rc, "state": state, "accepted": state == "accepted",
                   "wall_clock_s": round(time.monotonic() - started, 2), "log": str(log),
-                  "committed": committed}
+                  "committed": committed, "check_rc": check_rc}
         if commit_error:
             result["commit_error"] = commit_error
         live_status.unit(identity, state=state, pid=None,
@@ -532,45 +541,57 @@ def _run_unit(a: Assignment, manifest: dict, directory: Path, args: argparse.Nam
         return result
 
 
+def _remember(a: Assignment, swarm_id: str) -> None:
+    decision = a.ctx.decision
+    decision.source, decision.swarm = "swarm", swarm_id
+    Stats().record_decision(decision)
+    TaskMemory().remember(decision.decision_id, a.text, decision.shape, decision.tier, a.arm,
+                          model=decision.model)
+
+
+def ungraded_outcome(result: dict) -> str | None:
+    """These attempts have no quality observation, including during Ultra settlement."""
+    if result.get("state") == "no-change":
+        return "no-change"
+    if result.get("capped"):
+        return "capped"
+    outcome = cli._exit_outcome(result.get("agent_rc", 0))
+    return outcome if outcome in ("capped", "infrastructure") else None
+
+
 def _settle(assignments: list[Assignment], results: list[dict], swarm_id: str, *,
             defer_acceptance: bool = False) -> list[dict]:
-    router = cli._build_router()  # Reload after delegates finish.
+    """Each gradeable attempt owns 1/n of its recorded arm and model's trial."""
+    stats = Stats()
     groups = defaultdict(list)
-    for result in results:
-        # Neither usage caps nor unchanged units belong in the trial's denominator.
-        if not result.get("capped") and result.get("state") != "no-change":
-            groups[result["shape"], result["tier"], result["arm"]].append(result)
-    outcomes = []
-    for (shape, tier, arm), group in groups.items():
-        # Pins and preview plans did not persist seeds; seed without a trial.
-        router.select(shape, tier, [arm], record_impression=False)
-        if defer_acceptance:
-            # Ultra owns the final grades. Reserve one shared trial, without
-            # writing a reward or an accepted event that could outlive a failed build.
-            router.record_impression(shape, tier, arm, by=1)
-            continue
-        total, accepted = len(group), sum(row["accepted"] for row in group)
-        fraction = record_swarm_outcome(router, shape, tier, arm, total, accepted, stats=None)
-        outcomes.append(dict(shape=shape, tier=tier, arm=arm, total=total, accepted=accepted, fraction=fraction))
-    stats, memory = Stats(), TaskMemory()
+    superseded = {a.ctx.decision.parent_id for a in assignments if a.ctx.decision.parent_id}
     for a, result in zip(assignments, results):
-        if result.get("capped") or result.get("state") == "no-change":
-            event = "capped" if result.get("capped") else "no-change"
-            stats.annotate(a.plan["decision_id"], swarm=swarm_id, events=[event],
-                           impression_recorded=False, wall_clock_s=result["wall_clock_s"])
+        decision = a.ctx.decision
+        state = ungraded_outcome(result)
+        if state:
+            stats.annotate(decision.decision_id, status=state, events=[state], impression_recorded=False,
+                           wall_clock_s=result["wall_clock_s"], exit_code=result["agent_rc"],
+                           check_rc=result.get("check_rc"))
             continue
-        if defer_acceptance:
-            stats.annotate(a.plan["decision_id"], swarm=swarm_id, impression_recorded=True,
-                           events=["completed"] if result["agent_rc"] == 0 else [],
-                           wall_clock_s=result["wall_clock_s"])
-            continue
-        score = float(result["accepted"])
-        events = ["accepted", "verified"] if result["accepted"] else ["failed"]
-        if result["agent_rc"] == 0:
-            events.append("completed")
-        stats.annotate(a.plan["decision_id"], swarm=swarm_id, impression_recorded=True,
-                       final_score=score, events=events, wall_clock_s=result["wall_clock_s"])
-        memory.settle(a.plan["decision_id"], score)
+        groups[decision.shape, decision.tier, decision.chosen, decision.model].append(result)
+    outcomes = []
+    for (shape, tier, arm, model), group in groups.items():
+        router = cli._build_router()
+        total, accepted = len(group), sum(row["accepted"] for row in group)
+        for row in group:
+            # Only the last attempt can be reviewed, repaired and merged. Its
+            # share is fixed now, but carries no trial weight until Ultra grades it.
+            if defer_acceptance and row["decision_id"] not in superseded:
+                stats.annotate(row["decision_id"], swarm_share=1 / total, impression_recorded=False,
+                               events=["completed"] if row["agent_rc"] == 0 else [],
+                               check_rc=row["check_rc"], exit_code=row["agent_rc"], wall_clock_s=row["wall_clock_s"])
+                continue
+            settle(router, stats, row["decision_id"], "checked" if row["accepted"] else "failed",
+                   share=1 / total, within_swarm=swarm_id,
+                   check_rc=row["check_rc"], exit_code=row["agent_rc"], wall_clock_s=row["wall_clock_s"])
+        if not defer_acceptance:
+            outcomes.append(dict(shape=shape, tier=tier, arm=arm, model=model,
+                                 total=total, accepted=accepted, fraction=accepted / total))
     return outcomes
 
 
@@ -662,8 +683,7 @@ def _run_swarm(manifest: dict, args: argparse.Namespace, quota: dict, assignment
             prepared.append((brief, argv, env, worker.address if worker else None))
         # Only final assignments become decisions; speculative re-plans never do.
         for a in assignments:
-            Stats().record_decision(a.ctx.decision)
-            TaskMemory().remember(a.plan["decision_id"], a.text, a.plan["shape"], a.plan["tier"], a.arm)
+            _remember(a, swarm_id)
         counts = Counter(a.arm for a in assignments)
         semaphores = {a.arm: threading.Semaphore(max(1, plan_swarm(
             counts[a.arm], a.ctx.pools[a.arm].parallel_limit,
@@ -682,6 +702,39 @@ def _run_swarm(manifest: dict, args: argparse.Namespace, quota: dict, assignment
             for future in as_completed(futures):
                 result = future.result()
                 results_by_id[result["id"]] = result
+            # Run retries serially after the first wave. This respects both
+            # fan-out limits and keeps a unit's existing worktree exclusive.
+            retries, retry_results = [], []
+            for a in assignments:
+                unit_id = a.unit["id"]
+                first = results_by_id[unit_id]
+                if (first["accepted"] or first.get("state") == "no-change"
+                        or first.get("capped") or first["agent_rc"] == 130):
+                    continue
+                ctx = cli._stronger(asdict(a.ctx.decision), a.text)
+                if ctx is None:
+                    continue
+                retry = Assignment(a.unit, a.text, asdict(ctx.decision), ctx)
+                if retry.arm == args.host:
+                    ctx.template = ("claude --print --permission-mode auto {task}" if retry.arm == "claude"
+                                    else "codex exec --sandbox workspace-write {task}")
+                brief = render_brief(manifest, retry, assignments)
+                argv, env = dispatch_command(retry, None, directory, allow_network=ctx.decision.allow_network)
+                original_log = Path(first["log"])
+                saved_log = original_log.with_suffix(".first.log")
+                original_log.rename(saved_log)
+                first["log"] = str(saved_log)
+                _remember(retry, swarm_id)
+                Stats().annotate(first["decision_id"], escalations=1, retry_id=ctx.decision.decision_id)
+                live_status.unit(unit_id, arm=retry.arm, why=retry.plan["why"], finished_at=None)
+                future = executor.submit(_run_unit, retry, manifest, directory, args, threading.Semaphore(1),
+                                         brief, argv, env, None, cancel, live_status)
+                futures.append(future)
+                final = future.result()
+                final["previous_attempt"] = first
+                results_by_id[unit_id] = final
+                retries.append(retry)
+                retry_results.append(final)
         except BaseException:
             _stop_workers(cancel, executor, futures)
             raise
@@ -690,7 +743,9 @@ def _run_swarm(manifest: dict, args: argparse.Namespace, quota: dict, assignment
         if poller:
             poller.stop()
         results = [results_by_id[a.unit["id"]] for a in assignments]
-        outcomes = _settle(assignments, results, swarm_id, defer_acceptance=defer_acceptance)
+        attempts = [r.get("previous_attempt", r) for r in results]
+        outcomes = _settle(assignments + retries, attempts + retry_results, swarm_id,
+                           defer_acceptance=defer_acceptance)
         report = {"swarm_id": swarm_id, "name": manifest["name"], "units": results, "held": held,
                   "outcomes": outcomes, "channel_messages": poller.count if poller else 0,
                   "channel_log": str(directory / "channel.jsonl") if poller else None,
@@ -699,7 +754,6 @@ def _run_swarm(manifest: dict, args: argparse.Namespace, quota: dict, assignment
         summary = report  # Only a persisted summary counts as the run's result.
         if print_summary:
             print(json.dumps(summary, indent=2), flush=True)
-            _print_next_arms(assignments, results)
         exit_code = 0 if all(row["accepted"] or row.get("state") == "no-change" for row in results) else 1
         final_state = "done" if exit_code == 0 else "failed"
     except KeyboardInterrupt:
@@ -729,20 +783,6 @@ def _run_swarm(manifest: dict, args: argparse.Namespace, quota: dict, assignment
             if live_status:
                 live_status.finish(final_state, exit_code)
     return SwarmRun(summary, final_state, exit_code, error)
-
-
-def _print_next_arms(assignments: list[Assignment], results: list[dict]) -> None:
-    for a, result in zip(assignments, results):
-        if result["accepted"] or result.get("state") == "no-change":
-            continue
-        if result.get("capped"):
-            print(f"swarm: {a.unit['id']}: {caps.describe({**result['capped'], 'arm': a.arm})}; "
-                  "rerun it on another pool (no automatic retry)")
-            continue
-        stronger = STRENGTH_ORDER[STRENGTH_ORDER.index(a.arm) + 1:] if a.arm in STRENGTH_ORDER else ()
-        next_arm = next((arm for arm in stronger if arm in a.plan["eligible"]), None)
-        print(f"swarm: {a.unit['id']}: " + (f"consider {next_arm} next" if next_arm else
-              "no stronger eligible arm") + " (no automatic retry)")
 
 
 def run_swarm(args: argparse.Namespace, *, auto: bool) -> int:

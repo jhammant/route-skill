@@ -10,9 +10,9 @@ description: Decide where a task should run and dispatch it immediately — no c
 In Codex, pass `--host codex` on every task invocation; in Claude Code use
 `--host claude`. `ROUTE_HOST` is an alternative when explicitly set. The
 current host means "stay"; the other provider can receive a delegated task.
-Resolve the installed package executable (for a virtualenv installation,
-`<checkout>/.venv/bin/route` or `auto`). Do not use macOS `/sbin/route`.
-Use the resolved path wherever examples below say `route` or `auto`.
+Use `route` and `auto` from the same installed package throughout a task,
+including settlement. Check their resolved paths. Avoid stale checkout
+executables and macOS `/sbin/route`.
 Pass task text as a literal argument. Delegates do not inherit the parent
 conversation; supply scope and acceptance checks, then review their results.
 
@@ -41,13 +41,39 @@ codebase`, `overnight`) floor the tier at `hard` and favour `codex`, which
 runs GPT-6 Astra. Pass `--tier hard` when a task is plainly hours-long but
 the cue did not fire.
 
-The exit code records `completed` or `failed` on its own. Afterwards, **record
-how much fixing it needed**, using the `decision_id` from the plan, so the router
-learns the signal it cannot see:
+If a delegate fails, the CLI retries once on the next stronger eligible
+arm, respecting privacy, quota and pins. If it says `stay`, take over here.
+Do not launch a second retry.
+
+## Record the result
+
+Use the **last attempt's** `decision_id`, model and effort. Each retry has a
+new ID linked to the first. After checking the work, pick the matching command.
 
 ```sh
-route settle --decision <id> --fix-passes <N> --merged    # or --abandoned
+route settle --decision <id> --fix-passes <N> --merged
+route outcome --decision <id> --outcome tests-passed
+route outcome --decision <id> --outcome review-clean
+route outcome --decision <id> --outcome accepted
+route settle --decision <id> --abandoned --retry-task "<original brief>"
 ```
+
+A successful exit means `completed` only. Ungraded attempts expire after
+seven days without a penalty. Host acceptance alone carries half a trial.
+Passed tests, a clean review or a merge carry a full trial. Count repair
+passes honestly. Zero, one, two, three and four or more earn 1, 0.7, 0.4,
+0.1 and 0. Abandonment earns zero. Report infrastructure or quota problems
+as `--outcome infrastructure` or `--outcome capped` to keep them neutral.
+
+For a delayed retry, pass the exact original brief in the original directory.
+Without it Route can record the failure but cannot replay the task. Reuse the
+ID to correct a grade. Omitting `--decision` **always creates another decision**.
+Only use that form for a direct delegation, with `--shape`, `--tier`, the
+actual `--arm`, `--model`, `--effort` and `--source codex|kimi|cs`.
+
+A changed model name, version or quantisation starts from priors. Use
+`route stats --history` to inspect old counts. If Route warns about impossible
+counts, `route repair` backs them up before clamping them.
 
 The router also nudges toward pools with quota about to expire unused and away
 from pools on course to run out (`quota_adjustment` in the plan). The quota
@@ -93,8 +119,6 @@ Rules that still apply in auto mode:
   task on the host. Sensitive tasks prefer local arms and exclude other remote
   providers. Critical quota removes an arm before selection. If none survive,
   open tasks stay on the host and sensitive tasks fail.
-- Failed verification escalates at most one hop, to the next-stronger eligible
-  arm, and records a negative outcome for the arm it leaves.
 - `/auto` never triggers paid provisioning — no spinning up rented GPUs.
 
 If you want to see the decision before it runs, use `/route` instead.
@@ -163,8 +187,9 @@ broadcast when supported; `route swarm-log` reads the hub transcript. Use
 (default 4), `--ttl` (120 minutes), `--unit-timeout` (3600 seconds), and
 `--check-timeout` (600 seconds) bound the run. `--allow-network` is Codex-only
 and refused for sensitive units. Swarm outcomes are already settled as one
-trial per `(shape, tier, arm)` group: do not run `settle` on individual members.
-Failed units get a stronger-arm suggestion only; do not retry automatically.
+trial per `(shape, tier, arm, model)` group. Do not settle units separately.
+A failed unpinned unit can retry once in its worktree. Check `previous_attempt`
+in the summary before taking further action.
 
 **Watching a swarm:** Each swarm directory has an atomically updated, private
 `status.json` following the `route-swarm-status/1` contract, with unit states,

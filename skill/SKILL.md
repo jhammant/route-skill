@@ -10,9 +10,9 @@ description: Decide where a task should run — Claude, Codex, Kimi, DeepSeek, a
 In Codex, pass `--host codex` on every task invocation; in Claude Code use
 `--host claude`. `ROUTE_HOST` is an alternative when explicitly set. The
 current host means "stay"; the other provider can receive a delegated task.
-Resolve the installed package executable (for a virtualenv installation,
-`<checkout>/.venv/bin/route` or `auto`). Do not use macOS `/sbin/route`.
-Use the resolved path wherever examples below say `route` or `auto`.
+Use `route` and `auto` from the same installed package throughout a task,
+including settlement. Check their resolved paths. Avoid stale checkout
+executables and macOS `/sbin/route`.
 Pass task text as a literal argument. Delegates do not inherit the parent
 conversation; supply scope and acceptance checks, then review their results.
 
@@ -39,23 +39,40 @@ Then:
    `claude --print --permission-mode auto` when delegating from Codex to Claude,
    or the existing `/codex`, `/kimi`, `/deepseek`, `/local-llm`, or `/free-llm`
    skills. Keep their existing dispatch commands.
-4. **Record a graded outcome; the router only learns what you tell it.** The
-   exit code records `completed`/`failed` on its own, but the real signal is how
-   much fixing the result needed. The plan prints a `decision_id`; after
-   verifying, run one of:
+4. **Grade the attempt you checked.** If an unpinned delegate fails, the
+   CLI can ask to retry once on the next stronger eligible arm. Surface the
+   prompt and wait for confirmation. Respect privacy and pins. If the retry
+   says `stay`, do the work here.
 
-   ```sh
-   route settle --decision <id> --fix-passes <N> --merged   # kept after N fix passes
-   route settle --decision <id> --abandoned                 # supervising agent rewrote it
-   route outcome --shape <s> --tier <t> --arm <a> --score 0.85   # any 0..1 verified score
-   ```
+## Record the result
 
-   Fix passes map to a score: 0 → 1.0, 1 → 0.7, 2 → 0.4, 3 → 0.1, more → 0. The
-   score replaces that decision's earlier `completed` rather than adding a
-   second trial, so nothing double-counts. `--outcome accepted|verified|failed`
-   still works. On failed verification, retry once on the next-stronger eligible
-   arm (one hop only). `route stats --quota` shows quota spent per dispatch and
-   per accepted result for each arm.
+Use the **last attempt's** `decision_id`, model and effort. Each retry has a
+new ID linked to the first. After checking the work, pick the matching command.
+
+```sh
+route settle --decision <id> --fix-passes <N> --merged
+route outcome --decision <id> --outcome tests-passed
+route outcome --decision <id> --outcome review-clean
+route outcome --decision <id> --outcome accepted
+route settle --decision <id> --abandoned --retry-task "<original brief>"
+```
+
+A successful exit means `completed` only. Ungraded attempts expire after
+seven days without a penalty. Host acceptance alone carries half a trial.
+Passed tests, a clean review or a merge carry a full trial. Count repair
+passes honestly. Zero, one, two, three and four or more earn 1, 0.7, 0.4,
+0.1 and 0. Abandonment earns zero. Report infrastructure or quota problems
+as `--outcome infrastructure` or `--outcome capped` to keep them neutral.
+
+For a delayed retry, pass the exact original brief in the original directory.
+Without it Route can record the failure but cannot replay the task. Reuse the
+ID to correct a grade. Omitting `--decision` **always creates another decision**.
+Only use that form for a direct delegation, with `--shape`, `--tier`, the
+actual `--arm`, `--model`, `--effort` and `--source codex|kimi|cs`.
+
+A changed model name, version or quantisation starts from priors. Use
+`route stats --history` to inspect old counts. If Route warns about impossible
+counts, `route repair` backs them up before clamping them.
 
 **What the plan JSON tells you** (mention anything unusual when you explain the decision):
 
@@ -191,8 +208,9 @@ broadcast when supported; `route swarm-log` reads the hub transcript. Use
 (default 4), `--ttl` (120 minutes), `--unit-timeout` (3600 seconds), and
 `--check-timeout` (600 seconds) bound the run. `--allow-network` is Codex-only
 and refused for sensitive units. Swarm outcomes are already settled as one
-trial per `(shape, tier, arm)` group: do not run `settle` on individual members.
-Failed units get a stronger-arm suggestion only; do not retry automatically.
+trial per `(shape, tier, arm, model)` group. Do not settle units separately.
+A failed unpinned unit can retry once in its worktree. Check `previous_attempt`
+in the summary before taking further action.
 
 **Watching a swarm:** Each swarm directory has an atomically updated, private
 `status.json` following the `route-swarm-status/1` contract, with unit states,

@@ -34,7 +34,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from .router import REWARD_EVENT, Router
+from .router import Router
 from .stats import Decision, Stats
 
 #: quotamax headroom -> fan-out cap. "abundant" resolves to the pool's own
@@ -137,14 +137,14 @@ def record_swarm_outcome(
     if not 0 <= units_accepted <= units_total:
         raise ValueError("units_accepted must be within [0, units_total]")
     fraction = units_accepted / units_total
-    router.record_impression(shape, tier, arm, by=1)
-    if fraction:
-        router.reward(shape, tier, arm, REWARD_EVENT, by=fraction)
+    router.adjust(shape, tier, arm, 1.0, fraction)
     if stats is not None:
         # Per-unit detail lives in stats only — never in the posterior.
         stats.record_decision(Decision(
             cell=f"route:{shape}:{tier}", shape=shape, tier=tier,
-            eligible=[arm], chosen=arm, why="swarm",
+            eligible=[arm], chosen=arm, why="swarm", source="swarm",
+            model=router.models.get(arm, "unknown"), status="graded", final_score=fraction,
+            trial_weight=1.0, impression_recorded=True,
             units=[True] * units_accepted + [False] * (units_total - units_accepted),
         ))
     return fraction

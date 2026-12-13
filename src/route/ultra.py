@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import contextlib
 import io
-from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
@@ -34,7 +33,7 @@ from .pools import Pool, pool_family, pools_for_host
 from .sensitive import detect_sensitive
 from .storage import atomic_write, state_dir
 from .swarm_dispatch import (has_result_commit, is_artefact, render_brief, run_swarm_manifest, signal_tree,
-                             stage_argv, swarm_dir, worker_state)
+                             stage_argv, swarm_dir, ungraded_outcome, worker_state)
 from .swarm_status import utc_now
 from .ultra_plan import Plan, PlanError, lint_plan, merge_overlaps, parse_plan, planner_prompt, to_manifest
 from .ultra_review import (Finding, confirm, fix_prompt, merge_prompt, needs_review, parse_review, resolved,
@@ -986,34 +985,20 @@ def _merge_unit(run: Run, unit: dict, unit_branch: str, path: Path, branch: str,
 def _settle(run: Run, rows: dict[str, dict]) -> None:
     """Only a merged unit whose integration passed the goal check can earn credit.
 
-    The swarm recorded the units sharing an arm and cell as one trial, so each
-    unit's grade carries 1/n of that trial's weight.
+    The swarm fixed each attempt's share before review. Settlement reads it
+    under lock from the decision, including the original model identity.
     """
-    stats = cli.Stats()
-    cells: dict[str, tuple] = {}
-    # Match the swarm's trial membership before computing each unit's share.
-    # A replacement worker's result must never be attributed to the capped arm.
-    ungraded = {uid for uid, row in rows.items() if row.get("capped") or row.get("state") == "no-change"}
-    with run.lock:
-        for unit_id in ungraded:
-            why = "no-change" if rows[unit_id].get("state") == "no-change" else "routed arm hit a usage cap"
-            run.progress["units"][unit_id].update(settled=False, settle_note=f"{why}; not graded")
-    rows = {unit_id: row for unit_id, row in rows.items() if unit_id not in ungraded}
-    for unit_id, row in rows.items():
-        try:
-            decision = stats.decision(row["decision_id"])
-        except ValueError:
-            decision = {}
-        cells[unit_id] = (decision.get("shape", row.get("shape")), decision.get("tier", row.get("tier")),
-                          decision.get("chosen", row.get("arm")))
-    shares = {cell: 1 / count for cell, count in Counter(cells.values()).items()}
     goal_passed = run.progress.get("integration", {}).get("goal_check_passed", False)
     for unit_id, row in rows.items():
         state = run.progress["units"][unit_id]
+        neutral = ungraded_outcome(row)
+        if neutral:
+            with run.lock:
+                state.update(settled=False, settle_note=f"{neutral}; not graded")
+            continue
         accepted = state["state"] == "merged" and goal_passed
         argv = ["settle", "--decision", row["decision_id"], "--fix-passes", str(state.get("fix_passes", 0)),
-                "--merged" if accepted else "--abandoned", "--within-swarm", run.id,
-                "--weight", repr(shares[cells[unit_id]])]
+                "--merged" if accepted else "--abandoned", "--within-swarm", run.id]
         with contextlib.redirect_stdout(io.StringIO()):
             try:
                 rc = cli.main(argv)

@@ -28,6 +28,7 @@ def test_codex_model_reads_codex_home_config(tmp_path, monkeypatch):
     home.mkdir(parents=True)
     (home / "config.toml").write_text('model = "gpt-5.6-sol"\nmodel_reasoning_effort = "max"\n')
     assert load_pools()["codex"].model.ident() == "gpt-5.6-sol"
+    assert load_pools()["codex"].effort == "max"
 
 
 def test_codex_model_ignores_a_broken_config(tmp_path):
@@ -199,9 +200,8 @@ def test_reseed_moves_seeds_and_keeps_observations(storage):
     old = Router(storage=storage, priors=load_priors(), rng=MeanRNG())
     eligible = ["claude", "codex", "kimi"]
     old.select("coding:implement", "hard", eligible, record_impression=False)
-    # rewards do not imply impressions in banditry: 4 tries, 3 accepted.
-    for _ in range(4):
-        old.record_impression("coding:implement", "hard", "codex")
+    # Four settled trials, three successes and a failure.
+    old.reward("coding:implement", "hard", "codex", by=0)
     for _ in range(3):
         old.reward("coding:implement", "hard", "codex", REWARD_EVENT)
     before = old.observed_counts("coding:implement", "hard")

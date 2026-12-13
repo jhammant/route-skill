@@ -1,31 +1,31 @@
-"""Outcome -> reward events, and the escalation ladder (SPEC steps 6-7).
-
-Events, ranked by the signal that is hardest to fake:
-
-    accepted  — diff kept, no escalation needed — the REAL signal (drives selection)
-    verified  — tests passed
-    completed — ran without erroring
-
-Escalation is capped at one hop: on failed verification, retry once on the
-next-stronger eligible arm. Escalating away from an arm records a negative
-outcome for it (an impression with no reward), so unreliable routes decay
-without anyone tuning weights.
-"""
+"""Settle each decision once, replacing its contribution on corrections."""
 
 from __future__ import annotations
 
 import math
+from copy import copy
 
+from .memory import TaskMemory
 from .pools import Pool
 from .router import Router
+from .stats import Stats
+from .storage import settlement_update
 
-#: outcome -> reward events to record, cumulative up the ladder.
-OUTCOME_EVENTS: dict[str, tuple[str, ...]] = {
+# Host acceptance cannot establish that tests or a review ran.
+OUTCOME_EVENTS = {
     "completed": ("completed",),
+    "accepted": ("completed", "accepted"),
+    "checked": ("completed", "verified", "accepted"),
     "verified": ("completed", "verified"),
-    "accepted": ("completed", "verified", "accepted"),
-    "failed": (),
+    "tests-passed": ("completed", "verified", "tests-passed"),
+    "review-clean": ("completed", "verified", "review-clean"),
+    "merged": ("completed", "verified", "accepted", "merged"),
+    "failed": ("failed",),
+    "abandoned": ("failed", "abandoned"),
+    "infrastructure": ("infrastructure",),
+    "capped": ("capped",),
 }
+HOST_WEIGHT = 0.5
 
 
 def validate_score(score: float) -> float:
@@ -42,40 +42,100 @@ def score_from_fix_passes(fix_passes: int = 0, *, abandoned: bool = False) -> fl
 
 
 def record_score(router: Router, shape: str, tier: str, arm: str, score: float, *,
-                 previous_score: float = 0.0, impression_recorded: bool = False,
+                 previous_score: float = 0.0, previous_weight: float = 0.0,
                  weight: float = 1.0) -> None:
-    """Credit one fractional trial, or replace an existing trial's reward.
-
-    A dispatch already owns its impression. Moving its reward by the delta
-    changes alpha by that delta and beta by its negative, never its mass.
-    ``weight`` is the share of the trial this score owns: a swarm records n
-    units sharing an arm and cell as ONE trial, so regrading one of them may
-    only move 1/n of it.
-    """
+    """Adjust both Beta parameters, including changes in confidence."""
     score = validate_score(score)
     previous_score = validate_score(previous_score)
-    if not 0 < weight <= 1:
-        raise ValueError("weight must be in (0, 1]")
-    if not impression_recorded:
-        router.observe(shape, tier, arm, [arm])
-    delta = (score - previous_score) * weight
-    if delta:
-        # Write directly: settlement must report storage errors, not silently
-        # swallow them through banditry.reward's fail-open policy.
-        from .router import REWARD_EVENT, cell_name
-        router.storage.incr(f"{cell_name(shape, tier)}:{REWARD_EVENT}", arm, delta)
+    if not 0 <= weight <= 1 or not 0 <= previous_weight <= 1:
+        raise ValueError("weight must be in [0, 1]")
+    mass = weight - previous_weight
+    credit = score * weight - previous_score * previous_weight
+    if mass or credit:
+        router.adjust(shape, tier, arm, mass, credit)
+
+
+def _grade(decision: dict, outcome: str, score: float | None, share: float) -> tuple:
+    """A correction replaces a grade. A weaker signal cannot erase a stronger one."""
+    if score is not None:
+        return validate_score(score), share, "graded"
+    previous = decision.get("final_score")
+    status = decision.get("status", "pending")
+    if outcome in ("infrastructure", "capped"):
+        return None, 0.0, outcome
+    if (status == "graded" or outcome == "completed"
+            or (outcome == "accepted" and status in ("verified", "failed"))):
+        return previous, decision.get("trial_weight", 0.0), status
+    if outcome in ("failed", "abandoned"):
+        return 0.0, share, "failed"
+    if outcome == "accepted":
+        return 1.0, share * HOST_WEIGHT, "accepted"
+    return 1.0, share, "verified"
+
+
+def settle(router: Router, stats: Stats, decision_id: str, outcome: str, *,
+           score: float | None = None, share: float = 1.0, within_swarm: str | None = None,
+           automatic: bool = False, **fields) -> dict:
+    """Read the last grade and publish its replacement under the same lock."""
+    with settlement_update(stats.decisions_path.parent):
+        row = stats.decision(decision_id)
+        if row.get("swarm") and row["swarm"] != within_swarm:
+            raise ValueError(f"decision {decision_id} was settled as part of swarm {row['swarm']}")
+        if row.get("swarm"):
+            if row.get("status") in ("capped", "infrastructure", "no-change"):
+                raise ValueError(f"decision {decision_id} had no quality observation")
+            # Ultra stores a share before review without creating a trial.
+            share = row.get("trial_weight") or row.get("swarm_share") or share
+        shape, tier, arm = row["shape"], row["tier"], row["chosen"]
+        already = set(row.get("outcome_events", []))
+        if automatic and row.get("status") not in ("pending", "expired"):
+            # A supervisor may have settled while the process was still running.
+            outcome = "completed"
+        events = list(OUTCOME_EVENTS[outcome]) if outcome else []
+        if score is not None:
+            events.append("graded")
+        if fields.get("exit_code") == 0 and "completed" not in events:
+            events.append("completed")
+        value, weight, status = _grade(row, outcome, score, share)
+        if not row.get("model") or row["model"] == "unknown":
+            # Keep the grade for audit. We cannot attribute it to a model.
+            weight = 0.0
+        else:
+            if router.models.get(arm) != row["model"]:
+                router = copy(router)
+                router.models = {**router.models, arm: row["model"]}
+                router.community = {}
+            with router.storage.transaction():
+                record_score(router, shape, tier, arm, value or 0.0, weight=weight,
+                             previous_score=row.get("final_score") or 0.0,
+                             previous_weight=row.get("trial_weight", 0.0))
+                for event in ("completed", "verified"):
+                    if event in events and event not in already:
+                        router.reward(shape, tier, arm, event, by=share)
+        stats.annotate(decision_id, events=events, final_score=value, status=status, trial_weight=weight,
+                       impression_recorded=True, **fields)
+        if weight or row.get("trial_weight"):
+            TaskMemory(stats.decisions_path.parent).settle(decision_id, value, weight)
+        return {"recorded": "graded" if score is not None else outcome, "decision_id": decision_id,
+                "arm": arm, "cell": row["cell"], "score": value, "weight": weight,
+                **({} if score is not None else {"already": sorted(already),
+                   "events": [event for event in events if event not in already]})}
 
 
 def record_outcome(router: Router, shape: str, tier: str, arm: str, outcome: str) -> None:
-    """Record an outcome as its reward events. Unknown outcomes raise."""
+    """Record one standalone outcome for callers without a decision log."""
     events = OUTCOME_EVENTS[outcome]
-    for event in events:
-        router.reward(shape, tier, arm, event)
+    value, weight, _ = _grade({}, outcome, None, 1.0)
+    with router.storage.transaction():
+        if weight:
+            record_score(router, shape, tier, arm, value, weight=weight)
+        for event in events:
+            if event in ("completed", "verified"):
+                router.reward(shape, tier, arm, event)
 
 
 def record_failure(router: Router, shape: str, tier: str, arm: str) -> None:
-    """A negative outcome: an impression with no reward."""
-    router.record_impression(shape, tier, arm)
+    record_score(router, shape, tier, arm, 0.0)
 
 
 def escalate(
@@ -87,6 +147,7 @@ def escalate(
     pools: dict[str, Pool],
     *,
     already_escalated: bool = False,
+    recorded: bool = False,
 ) -> str | None:
     """Retry once on the next-stronger eligible arm; None when capped.
 
@@ -94,7 +155,8 @@ def escalate(
     """
     if already_escalated or failed_arm not in pools:
         return None
-    record_failure(router, shape, tier, failed_arm)
+    if not recorded:
+        record_failure(router, shape, tier, failed_arm)
     failed_strength = pools[failed_arm].strength
     candidates = [
         arm for arm in eligible

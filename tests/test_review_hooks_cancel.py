@@ -8,12 +8,15 @@ from unittest.mock import patch
 import pytest
 
 from route import swarm_dispatch as s
+from route.stats import Decision
 
 
 def test_interrupted_swarm_leaves_no_running_worker():
     started, release, finished = threading.Event(), threading.Event(), threading.Event()
     pool = SimpleNamespace(parallel_limit=1, quota_provider=None)
-    ctx = SimpleNamespace(task_on_stdin=False, pools={"claude": pool}, decision=object())
+    decision = Decision("route:code:small", "code", "small", ["claude"], "claude", "test",
+                        decision_id="review", model="claude")
+    ctx = SimpleNamespace(task_on_stdin=False, pools={"claude": pool}, decision=decision)
     a = s.Assignment({"id": "unit", "task": "test", "check": "true"}, "test",
         {"chosen": "claude", "why": "test", "shape": "code", "tier": "small", "decision_id": "review"}, ctx)
     manifest = {"name": "review", "swarm_id": "review", "units": [a.unit]}

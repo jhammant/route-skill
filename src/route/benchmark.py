@@ -39,10 +39,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable
 
-from .pools import Pool
+from .pools import Pool, load_pools
 from .router import IMPRESSION_EVENT, REWARD_EVENT
 from .stats import Stats, Throughput
-from .storage import JsonStorage, state_dir
+from .storage import JsonStorage, evidence_key, state_dir
 
 #: The separate namespace. Benchmark counts NEVER touch ``route:`` cells.
 BENCH_PREFIX = "bench"
@@ -351,21 +351,30 @@ def run_benchmark(
             except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
                 result = BenchResult(suite=suite, arm=arm, error=str(exc))
             if result.total:
-                record_result(storage, result)
+                record_result(storage, result, model=pools[arm].model.ident())
             results.append(result)
     return results
 
 
-def record_result(storage: JsonStorage, result: BenchResult) -> None:
+def record_result(storage: JsonStorage, result: BenchResult, *, model: str | None = None) -> None:
     """One Bernoulli observation per suite task, in the bench namespace."""
     cell = bench_cell(result.shape, result.tier)
-    storage.incr(f"{cell}:{IMPRESSION_EVENT}", result.arm, result.total)
-    if result.passed:
-        storage.incr(f"{cell}:{REWARD_EVENT}", result.arm, result.passed)
+    model = model or load_pools()[result.arm].model.ident()
+    if model == "unknown":
+        return
+    slot = evidence_key(result.arm, model)
+    with storage.transaction():
+        if (cell, slot) in storage.problems:
+            raise ValueError(f"{cell} {slot} is quarantined. Run route repair.")
+        storage.incr(f"{cell}:{IMPRESSION_EVENT}", slot, result.total)
+        storage.incr(f"{cell}:{REWARD_EVENT}", slot, result.passed)
 
 
-def bench_counts(storage: JsonStorage) -> dict[str, dict[str, tuple[float, float]]]:
-    """{context: {arm: (alpha, beta)}} of benchmark evidence, priors NOT included."""
+def bench_counts(storage: JsonStorage, models: dict | None = None) -> dict[str, dict[str, tuple[float, float]]]:
+    """Only benchmark evidence for the selected model identities."""
+    if models is None:
+        models = {arm: pool.model.ident() for arm, pool in load_pools().items()}
+    storage = storage.snapshot()
     cells: dict[tuple[str, str], set[str]] = {}
     for key in storage.keys(f"{BENCH_PREFIX}:"):
         parsed = parse_bench_key(key)
@@ -378,9 +387,12 @@ def bench_counts(storage: JsonStorage) -> dict[str, dict[str, tuple[float, float
         impressions = storage.counts(f"{cell}:{IMPRESSION_EVENT}")
         rewards = storage.counts(f"{cell}:{REWARD_EVENT}")
         arms: dict[str, tuple[float, float]] = {}
-        for arm in impressions.keys() | rewards.keys():
-            won = rewards.get(arm, 0)
-            lost = max(impressions.get(arm, 0) - won, 0)
+        for arm, model in models.items():
+            slot = evidence_key(arm, model)
+            if model == "unknown" or (cell, slot) in storage.problems:
+                continue
+            won = rewards.get(slot, 0)
+            lost = impressions.get(slot, 0) - won
             if won or lost:
                 arms[arm] = (won, lost)
         if arms:
@@ -410,7 +422,7 @@ def seed_enabled() -> bool:
         return False
 
 
-def seed_priors(storage: JsonStorage, *, discount: float = BENCHMARK_DISCOUNT) -> dict[str, dict[str, tuple[float, float]]]:
+def seed_priors(storage: JsonStorage, *, models: dict | None = None, discount: float = BENCHMARK_DISCOUNT) -> dict[str, dict[str, tuple[float, float]]]:
     """Benchmark counts discounted to prior strength; {} unless --seed was used.
 
     Fed into the Router exactly like pulled community priors: they become
@@ -421,5 +433,5 @@ def seed_priors(storage: JsonStorage, *, discount: float = BENCHMARK_DISCOUNT) -
         return {}
     return {
         context: {arm: (alpha * discount, beta * discount) for arm, (alpha, beta) in arms.items()}
-        for context, arms in bench_counts(storage).items()
+        for context, arms in bench_counts(storage, models).items()
     }

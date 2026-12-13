@@ -14,11 +14,12 @@ from __future__ import annotations
 import json
 import time
 import uuid
+from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from .router import REWARD_EVENT, Router, parse_cell
-from .storage import atomic_write, state_dir
+from .router import Router, parse_cell
+from .storage import atomic_write, evidence_write, recover, state_dir, state_lock
 
 
 @dataclass
@@ -45,6 +46,21 @@ class Decision:
     decision_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     impression_recorded: bool = False
     final_score: float | None = None
+    model: str = "unknown"
+    effort: str = "default"
+    source: str = "route"
+    host: str | None = None
+    parent_id: str | None = None
+    swarm: str | None = None
+    trial_weight: float = 0.0
+    status: str = "pending"
+    data_class: str = "open"
+    no_quota: bool = False
+    context: str = "brief"
+    allow_network: bool = False
+
+
+PENDING_SECONDS = 7 * 24 * 60 * 60
 
 
 @dataclass
@@ -61,20 +77,29 @@ class Throughput:
 
 
 def _append_jsonl(path: Path, record: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(record, sort_keys=True) + "\n")
+    line = json.dumps(record, sort_keys=True).encode() + b"\n"
+    with state_lock(path.parent):
+        # Copy the existing bytes without parsing or reserializing the log.
+        try:
+            previous = path.read_bytes()
+        except FileNotFoundError:
+            previous = b""
+        if previous and not previous.endswith(b"\n"):
+            line = b"\n" + line
+        atomic_write(path, previous + line)
 
 
 def _read_jsonl(path: Path) -> list[dict]:
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError:
+        lines = path.read_bytes().splitlines()
+    except FileNotFoundError:
         return []
     out = []
     for line in lines:
         try:
-            out.append(json.loads(line))
+            row = json.loads(line)
+            if isinstance(row, dict):
+                out.append(row)
         except ValueError:
             continue
     return out
@@ -95,36 +120,34 @@ class Stats:
                 return row
         raise ValueError(f"unknown decision: {decision_id}")
 
-    def identify(self, decision: dict) -> dict:
-        """Assign an ID when settling a pre-ID log row, retaining its position."""
-        if decision.get("decision_id"):
-            return decision
-        rows = self.decisions()
-        for row in reversed(rows):
-            if row == decision:
-                row["decision_id"] = uuid.uuid4().hex
-                atomic_write(self.decisions_path, "".join(json.dumps(r, sort_keys=True) + "\n" for r in rows))
-                return row
-        raise ValueError("decision no longer exists")
-
     def record_outcome_events(self, events: list[str], *, decision_id: str | None = None) -> None:
         """Attach events to a specific decision, or the most recent for legacy callers."""
         self.annotate(decision_id, events=events)
 
     def annotate(self, decision_id: str | None, *, events: list[str] = (), **fields) -> None:
-        rows = self.decisions()
-        if not rows:
+        with state_lock(self.decisions_path.parent):
+            # Replace only the target line. Preserve pre-ID rows and even
+            # unrelated malformed lines byte-for-byte for later recovery.
+            try:
+                log = self.decisions_path.read_bytes().decode("utf-8", errors="surrogateescape")
+                lines = log.splitlines(keepends=True)
+            except FileNotFoundError:
+                lines = []
+            for index in reversed(range(len(lines))):
+                try:
+                    row = json.loads(lines[index])
+                except ValueError:
+                    continue
+                if not isinstance(row, dict) or decision_id is not None and row.get("decision_id") != decision_id:
+                    continue
+                row.update(fields)
+                if events:
+                    row["outcome_events"] = sorted(set(row.get("outcome_events", [])) | set(events))
+                lines[index] = json.dumps(row, sort_keys=True) + "\n"
+                evidence_write(self.decisions_path, "".join(lines))
+                return
             if decision_id is not None:
                 raise ValueError(f"unknown decision: {decision_id}")
-            return
-        target = rows[-1] if decision_id is None else next(
-            (r for r in rows if r.get("decision_id") == decision_id), None)
-        if target is None:
-            raise ValueError(f"unknown decision: {decision_id}")
-        target.update(fields)
-        if events:
-            target["outcome_events"] = sorted(set(target.get("outcome_events", [])) | set(events))
-        atomic_write(self.decisions_path, "".join(json.dumps(r, sort_keys=True) + "\n" for r in rows))
 
     def annotate_last(self, **fields) -> None:
         """Set fields (wall clock, quota cost) on the most recent decision."""
@@ -134,7 +157,13 @@ class Stats:
         _append_jsonl(self.throughput_path, asdict(sample))
 
     def decisions(self) -> list[dict]:
-        return _read_jsonl(self.decisions_path)
+        recover(self.decisions_path.parent)
+        rows = _read_jsonl(self.decisions_path)
+        cutoff = time.time() - PENDING_SECONDS
+        for row in rows:
+            if row.get("status") == "pending" and row.get("ts", 0) < cutoff:
+                row["status"] = "expired"
+        return rows
 
     def throughput(self) -> list[dict]:
         return _read_jsonl(self.throughput_path)
@@ -158,12 +187,15 @@ def _bench_obs(router: Router) -> dict[tuple[str, str, str], float]:
         if event != "impression":
             continue
         for arm, count in router.storage.counts(key).items():
+            arm, _, model = arm.partition("|")
+            if not model or model != router.models.get(arm) or (key.rsplit(":", 1)[0], router.key(arm)) in router.storage.problems:
+                continue
             slot = (shape, tier, arm)
             totals[slot] = totals.get(slot, 0.0) + count
     return totals
 
 
-def report_cells(router: Router) -> list[dict]:
+def report_cells(router: Router, *, history: bool = False) -> list[dict]:
     """Per-cell, per-arm: observations, success rate, prior vs posterior.
 
     Showing prior and posterior side by side is the transparency that makes
@@ -184,20 +216,49 @@ def report_cells(router: Router) -> list[dict]:
     for shape, tier in sorted(cells):
         posterior = router.posterior(shape, tier)
         observed = router.observed_counts(shape, tier)
-        for arm in sorted(posterior):
-            pa, pb = posterior[arm]
+        if history:
+            for (arm, model), (wins, losses) in sorted(router.history(shape, tier).items()):
+                if model and model == router.models.get(arm):
+                    continue
+                rows.append({"cell": f"{shape}:{tier}", "arm": arm, "model": model or "legacy",
+                             "active": False, "obs": wins + losses, "rewards": wins,
+                             "success_rate": round(wins / (wins + losses), 4) if model else None})
+        blocked = router.storage.quarantined(f"route:{shape}:{tier}")
+        quarantined = {arm for arm in router.models if router.key(arm) in blocked}
+        for arm in sorted(posterior.keys() | quarantined):
             oa, ob = observed.get(arm, (0, 0))
             prior_a, prior_b = _prior_of(router, shape, tier, arm)
+            distribution = None
+            if arm in posterior:
+                pa, pb = posterior[arm]
+                distribution = f"Beta({pa:g},{pb:g})"
             rows.append({
                 "cell": f"{shape}:{tier}",
                 "arm": arm,
+                "model": router.models.get(arm, "unknown"),
+                "active": True,
+                "quarantined": arm in quarantined,
                 "obs": oa + ob,
                 "real_obs": oa + ob,
                 "bench_obs": bench.get((shape, tier, arm), 0),
                 "success_rate": round(oa / (oa + ob), 4) if (oa + ob) else None,
                 "prior": f"Beta({prior_a:g},{prior_b:g})",
-                "posterior": f"Beta({pa:g},{pb:g})",
+                "posterior": distribution,
             })
+    # An unresolved model has no counters. Count its decisions from the log
+    # even if provider settings have since changed.
+    skipped = Counter(
+        (row["shape"], row["tier"], row["chosen"])
+        for row in Stats(router.storage.path.parent).decisions()
+        if row.get("model") == "unknown" and row.get("chosen") and row.get("shape") and row.get("tier")
+    )
+    for (shape, tier, arm), count in sorted(skipped.items()):
+        rows.append({
+            "cell": f"{shape}:{tier}", "arm": arm, "model": "unknown",
+            "active": router.models.get(arm) == "unknown", "obs": 0, "real_obs": 0, "bench_obs": 0,
+            "success_rate": None, "posterior": None, "decisions": count,
+            "learning_skipped": "Unknown model at dispatch. Set the model in pools.toml or provider settings.",
+        })
     return rows
 
 
@@ -227,13 +288,20 @@ def report_quota(stats: Stats) -> list[dict]:
         arm = row.get("chosen", "?")
         agg = per_arm.setdefault(arm, {
             "arm": arm, "dispatches": 0, "completed": 0, "accepted": 0, "failed": 0,
-            "quota_costed": 0, "quota_delta_total": {}, "wall_clock_s_total": 0.0, "wall_clock_n": 0,
+            "decided": 0, "quota_costed": 0, "costed_accepts": 0, "quota_delta_total": {}, "wall_clock_s_total": 0.0, "wall_clock_n": 0,
         })
         agg["dispatches"] += 1
-        for event in ("completed", "accepted", "failed"):
-            agg[event] += event in events
+        failed = row.get("status") == "failed" or row.get("abandoned", False)
+        if "status" not in row:
+            failed = "failed" in events and "accepted" not in events
+        accepted = "accepted" in events and not failed and row.get("status") not in ("capped", "infrastructure")
+        agg["completed"] += "completed" in events
+        agg["accepted"] += accepted
+        agg["failed"] += bool(failed)
+        agg["decided"] += bool(accepted or failed)
         if quota and isinstance(quota.get("delta"), dict):
             agg["quota_costed"] += 1
+            agg["costed_accepts"] += accepted
             for label, pct in quota["delta"].items():
                 agg["quota_delta_total"][label] = agg["quota_delta_total"].get(label, 0.0) + float(pct)
         if isinstance(row.get("wall_clock_s"), (int, float)):
@@ -248,13 +316,13 @@ def report_quota(stats: Stats) -> list[dict]:
             "completed": agg["completed"],
             "accepted": agg["accepted"],
             "failed": agg["failed"],
-            "accept_rate": round(agg["accepted"] / agg["dispatches"], 2) if agg["dispatches"] else None,
+            "accept_rate": round(agg["accepted"] / agg["decided"], 2) if agg["decided"] else None,
             "quota_costed": n,
             "quota_pct_total": {k: round(v, 1) for k, v in agg["quota_delta_total"].items()},
             "quota_pct_per_dispatch": {k: round(v / n, 2) for k, v in agg["quota_delta_total"].items()} if n else {},
             "quota_pct_per_accept": {
-                k: round(v / agg["accepted"], 2) for k, v in agg["quota_delta_total"].items()
-            } if agg["accepted"] and n else {},
+                k: round(v / agg["costed_accepts"], 2) for k, v in agg["quota_delta_total"].items()
+            } if agg["costed_accepts"] else {},
             "wall_clock_s_mean": round(agg["wall_clock_s_total"] / agg["wall_clock_n"], 1) if agg["wall_clock_n"] else None,
         })
     return rows

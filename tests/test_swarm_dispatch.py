@@ -429,11 +429,14 @@ def test_outcome_is_one_weighted_trial_and_cannot_be_resettled(repo, tmp_path, o
     assert all(row["swarm"] == result["swarm_id"] and row["impression_recorded"] for row in decisions)
     assert [row["score"] for row in TaskMemory().rows()] == [1.0, 1.0, 0.0]
     for command in (["settle", "--decision", decisions[0]["decision_id"], "--fix-passes", "1"],
-                    ["outcome", "--decision", decisions[0]["decision_id"], "--outcome", "accepted"],
-                    ["outcome", "--shape", "coding:implement", "--tier", "moderate", "--arm", "codex", "--score", "1"]):
+                    ["outcome", "--decision", decisions[0]["decision_id"], "--outcome", "accepted"]):
         assert cli.main(command) == 2
         assert "was settled as part of swarm" in capsys.readouterr().err
     assert cli._build_router().observed_counts("coding:implement", "moderate")["codex"] == counts
+    assert cli.main(["outcome", "--shape", "coding:implement", "--tier", "moderate",
+                     "--arm", "codex", "--score", "1"]) == 0
+    assert Stats().decisions()[:-1] == decisions
+    assert Stats().decisions()[-1]["why"] == "direct"
 
 
 def test_needs_context_is_held_and_never_dispatched(repo, tmp_path, offline):
@@ -650,17 +653,17 @@ def test_swarm_keeps_pin_markers_on_reuse(repo, tmp_path, offline, capsys, monke
     assert [row["why"] for row in Stats().decisions()] == [f"veto:user-pin+pin-over-private-cue{extra}"] * 2
 
 
-def test_check_is_authoritative_even_after_nonzero_agent_exit(repo, tmp_path, offline):
+def test_nonzero_agent_exit_cannot_earn_credit_for_a_passing_check(repo, tmp_path, offline):
     # Arrange
     fake, _ = offline
     fake.agent_rc["one"] = 7
     path = manifest_file(repo, tmp_path, [unit("one", pool="codex")])
     # Act
-    assert run(path, "--no-amail") == 0
+    assert run(path, "--no-amail") == 1
     result, _ = summary()
     # Assert
     assert result["units"][0]["agent_rc"] == 7
-    assert result["units"][0]["accepted"] is True
+    assert result["units"][0]["accepted"] is False
 
 
 def test_agent_timeout_still_checks_but_cannot_be_accepted(repo, tmp_path, offline):
@@ -899,7 +902,7 @@ def test_plan_only_live_quota_does_not_cache_or_seed(repo, tmp_path, offline, mo
     assert not state_dir().exists()
 
 
-def test_failed_unit_suggests_stronger_eligible_arm_without_retry(repo, tmp_path, offline, monkeypatch, capsys):
+def test_failed_unit_retries_once_on_stronger_eligible_arm(repo, tmp_path, offline, monkeypatch):
     # Arrange: no pin, so stronger arms remain eligible in this cell.
     fake, _ = offline
     original = cli.plan_task
@@ -911,8 +914,11 @@ def test_failed_unit_suggests_stronger_eligible_arm_without_retry(repo, tmp_path
     path = manifest_file(repo, tmp_path, [{**unit("one"), "check": "exit 1"}])
     # Act / Assert
     assert run(path, "--no-amail") == 1
-    assert "consider codex next" in capsys.readouterr().out
-    assert len(fake.agents) == 1
+    assert [argv[0] for argv, _ in fake.agents] == ["kimi", "codex"]
+    first, second = Stats().decisions()
+    assert second["parent_id"] == first["decision_id"]
+    assert first["final_score"] == second["final_score"] == 0.0
+    assert first["model"] == "kimi-k2" and second["model"] == "gpt-6-astra"
 
 
 def test_inferred_sensitive_material_also_refuses_network(repo, tmp_path, offline):

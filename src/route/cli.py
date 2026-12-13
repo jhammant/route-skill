@@ -48,16 +48,16 @@ from .federate import (
 )
 from .pools import Pool, load_pools, pools_for_host
 from .memory import TaskMemory
-from .outcomes import OUTCOME_EVENTS, record_failure, record_score, score_from_fix_passes, validate_score
+from .outcomes import OUTCOME_EVENTS, escalate, score_from_fix_passes, settle, validate_score
 from .router import Router, cell_name, load_priors
 from .digest import CONTEXT_LEVELS, DEFAULT_MAX_CHARS, find_transcript, build_digest, prepare_handoff
 from .eligibility import fetch_usage, probably_private, quota_keys, quota_provider, quotamax_available
 from .sensitive import detect_sensitive
 from .shapes import SHAPES, ShapeClassification, classify_with_confidence
-from . import jevclass
+from . import caps, jevclass
 from .ship import RunResult, ShipAbort, build_pr_body, ship
-from .stats import report_quota, Decision, Stats, report_arm, report_cells, report_throughput
-from .storage import JsonStorage
+from .stats import report_quota, Decision, Stats, report_cells, report_throughput
+from .storage import JsonStorage, state_dir, state_lock
 from .surplus import load_surplus_k, quota_adjustment
 from .swarm import detect_swarm, plan_swarm
 
@@ -70,16 +70,18 @@ _PRIVATE_TOPIC_RE = re.compile(
 def _build_router() -> Router:
     fed = FederationState()
     storage = JsonStorage()
+    pools = load_pools()
+    models = {arm: pool.model.ident() for arm, pool in pools.items()}
     # Community priors (0.4x) and, if `benchmark --seed` was used, benchmark
     # priors (0.3x) both seed the live cells; own observations grow past them.
-    community: dict[str, dict[str, tuple[float, float]]] = fed.community_priors()
-    for context, arms in seed_priors(storage).items():
+    community: dict[str, dict[str, tuple[float, float]]] = fed.community_priors(models)
+    for context, arms in seed_priors(storage, models=models).items():
         cell = community.setdefault(context, {})
         for arm, (a, b) in arms.items():
             have_a, have_b = cell.get(arm, (0.0, 0.0))
             cell[arm] = (have_a + a, have_b + b)
-    priors = load_priors().with_aliases({name: pool.prior_like for name, pool in load_pools().items()})
-    return Router(storage=storage, priors=priors, community=community)
+    priors = load_priors().with_aliases({name: pool.prior_like for name, pool in pools.items()})
+    return Router(storage=storage, priors=priors, models=models, community=community)
 
 
 @dataclass
@@ -169,13 +171,17 @@ def plan_task(text: str, opts: argparse.Namespace, *, quota=None, exclude=(),
 
     if result is None:
         result = apply_gate(shape)
-    survivors = [arm for arm in result.eligible if arm not in exclude]
-    if survivors:
-        result.eligible = survivors
     router = _build_router()
     if not record:
         router = copy(router)
         router.storage = router.storage.snapshot()
+    try:
+        result.eligible = router.available(shape, tier, result.eligible)
+    except ValueError as exc:
+        raise PlanningError(str(exc), 2) from exc
+    survivors = [arm for arm in result.eligible if arm not in exclude]
+    if survivors:
+        result.eligible = survivors
     memory = TaskMemory()
     adjustments = {arm: 0.0 for arm in result.eligible}
     neighbours = []
@@ -204,7 +210,7 @@ def plan_task(text: str, opts: argparse.Namespace, *, quota=None, exclude=(),
                 window.get("percentUsed"), window.get("resetsInMinutes"), k,
                 headroom=headroom)
         if record or memory.salt_path.is_file():
-            neighbours = memory.neighbours(text, shape, candidates)
+            neighbours = memory.neighbours(text, shape, candidates, models=router.models)
         chosen = router.select(shape, tier, result.eligible, prefer=prefer,
                                record_impression=False, neighbours=neighbours, quota_adjustment=adjustments)
         why = "posterior" if any(sum(v) for v in observed.values()) else "prior"
@@ -220,14 +226,20 @@ def plan_task(text: str, opts: argparse.Namespace, *, quota=None, exclude=(),
             why += f"-pressure:{chosen}"
 
     decision = Decision(cell=cell_name(shape, tier), shape=shape, tier=tier,
-                        eligible=result.eligible, chosen=chosen, why=why)
+                        eligible=result.eligible, chosen=chosen, why=why, host=host,
+                        model=pools[chosen].model.ident(), effort=pools[chosen].effort,
+                        source=getattr(args, "source", "route"), data_class=result.data_class,
+                        no_quota=args.no_quota, context=getattr(args, "context", "brief"),
+                        allow_network=getattr(args, "allow_network", False))
     if record:
         Stats().record_decision(decision)
-        memory.remember(decision.decision_id, text, shape, tier, chosen)
+        memory.remember(decision.decision_id, text, shape, tier, chosen, model=decision.model)
 
     plan = {
         "decision_id": decision.decision_id,
         "host": host,
+        "model": decision.model,
+        "effort": decision.effort,
         "shape": shape,
         "tier": tier,
         "horizon": "long" if long_horizon else "short",
@@ -282,13 +294,14 @@ def plan_task(text: str, opts: argparse.Namespace, *, quota=None, exclude=(),
 
 def decide(args: argparse.Namespace, *, auto: bool) -> int:
     text = " ".join(args.task).strip()
+    args.source = "auto" if auto else "route"
     try:
         plan, ctx = plan_task(text, args)
     except PlanningError as exc:
         print(f"route: {exc}", file=sys.stderr)
         return exc.exit_code
-    pools, router, decision = ctx.pools, ctx.router, ctx.decision
-    chosen, host, shape, tier = (plan[k] for k in ("chosen", "host", "shape", "tier"))
+    pools = ctx.pools
+    chosen, host = plan["chosen"], plan["host"]
     handoff = None
     if chosen != host and getattr(args, "context", "brief") != "brief":
         pool = pools[chosen]
@@ -309,10 +322,17 @@ def decide(args: argparse.Namespace, *, auto: bool) -> int:
         print("dispatch: stay (this task belongs here)")
         return 0
 
+    return _attempt(ctx, text, auto=auto, handoff=handoff)
+
+
+def _attempt(ctx: PlanContext, text: str, *, auto: bool, handoff=None, previous_rc: int = 0) -> int:
+    pools, router, decision = ctx.pools, ctx.router, ctx.decision
+    chosen, shape, tier = decision.chosen, decision.shape, decision.tier
     template, task_on_stdin = ctx.template, ctx.task_on_stdin
+    brief = text
     if handoff is not None:
         text, template = handoff.text, handoff.template
-    if getattr(args, "allow_network", False):
+    if decision.allow_network:
         if chosen == "codex":
             template = with_network(template)
             print("dispatch: network allowed for this codex run (--allow-network)")
@@ -327,28 +347,35 @@ def decide(args: argparse.Namespace, *, auto: bool) -> int:
             answer = ""
         if answer.strip().lower() not in ("y", "yes"):
             print("not dispatched")
-            return 0
+            return previous_rc
 
     router.observe(shape, tier, chosen, [a for a, p in pools.items() if p.accepts(shape)])
-    Stats().annotate(decision.decision_id, impression_recorded=True)
+    stats = Stats()
+    stats.annotate(decision.decision_id, impression_recorded=True, dispatched=True,
+                   fingerprint=TaskMemory().fingerprint(brief),
+                   context=handoff.level if handoff is not None else "brief")
 
-    usage_before = fetch_usage() if not args.no_quota else {}
+    usage_before = fetch_usage() if not decision.no_quota else {}
     started = time.monotonic()
     rc = _dispatch(template, text, target=chosen, stdin=task_on_stdin)
     wall_clock_s = round(time.monotonic() - started, 1)
     quota = _quota_cost(chosen, usage_before, fetch_usage() if usage_before else {}, pools=pools)
-    Stats().annotate(decision.decision_id, wall_clock_s=wall_clock_s, quota=quota)
-    # Other route calls may have learned while this subprocess was running.
-    # Reopen counts so its completion cannot overwrite their newer evidence.
-    _auto_outcome(_build_router(), shape, tier, chosen, rc, decision_id=decision.decision_id)
+    outcome = _exit_outcome(rc)
+    result = settle(router, stats, decision.decision_id, outcome, automatic=True, exit_code=rc,
+                    wall_clock_s=wall_clock_s, quota=quota)
+    print(f"outcome: {result['recorded']} (exit {rc}, recorded).")
+    print(f"settle: route settle --decision {decision.decision_id} --fix-passes N [--merged|--abandoned]")
     if quota:
         moved = ", ".join(
             f"{label} {quota['before'][label]:g}% -> {quota['after'][label]:g}% ({delta:+g})"
             for label, delta in quota["delta"].items()
         )
         print(f"quota: {quota['provider']} {moved}")
-    elif not args.no_quota:
+    elif not decision.no_quota:
         print(f"quota: not tracked for {chosen}" + ("" if quota_provider(chosen, pools) else " (no quota pool)"))
+    row = stats.decision(decision.decision_id)
+    if (rc or row.get("abandoned") or row["status"] == "failed") and rc not in (130, -signal.SIGINT):
+        return _retry(row, brief, auto=auto, previous_rc=rc)
     return rc
 
 
@@ -364,38 +391,72 @@ def _quota_cost(arm: str, before: dict, after: dict, *, pools: dict | None = Non
     return {"provider": provider, "before": b, "after": a, "delta": delta}
 
 
-def _auto_outcome(router: Router, shape: str, tier: str, arm: str, rc: int, *,
-                  decision_id: str | None = None) -> None:
-    """Close the loop from the exit code; the caller only adds what it knows.
-
-    ``completed`` (ran without erroring) is exactly what an exit code says,
-    so record it here rather than hoping the caller remembers. ``accepted``
-    (diff kept) and ``verified`` (tests passed) are still the caller's to
-    report via ``route outcome`` — that call skips anything already on the
-    decision, so nothing double-counts.
-    """
-    decision = Stats().decision(decision_id) if decision_id else {}
-    already = set(decision.get("outcome_events", []))
+def _exit_outcome(rc: int) -> str:
     if rc == 0:
-        if "completed" not in already:
-            router.reward(shape, tier, arm, "completed")
-        Stats().record_outcome_events(["completed"], decision_id=decision_id)
-        print(
-            "outcome: completed (recorded from exit code). When the diff is kept run\n"
-            f"  route outcome --shape {shape} --tier {tier} --arm {arm} --outcome accepted"
-        )
-    else:
-        # The impression is already counted with no reward — that IS the
-        # negative outcome. Mark the decision so stats can show it.
-        Stats().record_outcome_events(["failed"], decision_id=decision_id)
-        if decision_id and decision.get("final_score") is None and "accepted" not in already:
-            TaskMemory().settle(decision_id, 0.0)
-        print(
-            f"outcome: failed (exit {rc}, recorded). Retry once on the next-stronger arm:\n"
-            f"  route outcome --shape {shape} --tier {tier} --arm {arm} --outcome failed"
-        )
-    if decision_id:
-        print(f"settle: route settle --decision {decision_id} --fix-passes N [--merged|--abandoned]")
+        return "completed"
+    if rc == 75:
+        return "capped"
+    if rc < 0 or rc in (124, 126, 127, 130, 137, 143):
+        return "infrastructure"
+    return "failed"
+
+
+def _stronger(row: dict, text: str) -> PlanContext | None:
+    """Intersect the original eligible set with today's gates. Never widen a pin."""
+    if row.get("parent_id") or row["why"].startswith("veto:"):
+        return None
+    host, shape, tier, failed = row["host"], row["shape"], row["tier"], row["chosen"]
+    pools = pools_for_host(load_pools(), host)
+    sensitive = row.get("data_class") == "sensitive" or detect_sensitive(text)
+    try:
+        result = gate(text, shape, pools, host=host, sensitive=sensitive, private_cue=probably_private(text),
+                      quota={} if row["no_quota"] else fetch_quota())
+    except SensitiveRoutingError:
+        return None
+    if result.veto:
+        return None
+    eligible = [a for a in result.eligible if a in row["eligible"] and
+                (a == host or pools[a].dispatch_for(shape)[0])]
+    router = _build_router()
+    eligible = router.available(shape, tier, eligible)
+    arm = escalate(router, shape, tier, failed, eligible, pools, recorded=True)
+    if not arm:
+        return None
+    decision = Decision(row["cell"], shape, tier, eligible, arm, f"escalation:{failed}",
+                        model=pools[arm].model.ident(), effort=pools[arm].effort,
+                        parent_id=row["decision_id"], escalations=1, host=host, source=row["source"],
+                        no_quota=row["no_quota"], data_class=result.data_class,
+                        allow_network=row["allow_network"] and result.data_class != "sensitive")
+    template, stdin = pools[arm].dispatch_for(shape)
+    return PlanContext(pools, result, decision, template, stdin, router)
+
+
+def _retry(row: dict, text: str | None, *, auto: bool, previous_rc: int = 0) -> int:
+    """Recheck gates, reserve one child under lock, then release before running it."""
+    if (not row.get("dispatched") or row.get("parent_id") or row.get("escalations")
+            or row["why"].startswith("veto:") or row.get("swarm")):
+        return previous_rc
+    if not text:
+        print("route: supply --retry-task with the original brief to retry. Task text is never saved.",
+              file=sys.stderr)
+        return previous_rc
+    retry = _stronger(row, text)
+    if retry is None:
+        return previous_rc
+    decision, arm = retry.decision, retry.decision.chosen
+    stats = Stats()
+    with state_lock(state_dir()):
+        current = stats.decision(row["decision_id"])
+        if current.get("escalations") or (current.get("final_score") or 0) > 0:
+            return previous_rc
+        stats.annotate(row["decision_id"], escalations=1, retry_id=decision.decision_id)
+        stats.record_decision(decision)
+        TaskMemory().remember(decision.decision_id, text, decision.shape, decision.tier, arm, model=decision.model)
+    print(json.dumps(asdict(decision)), flush=True)
+    if arm == row["host"]:
+        print("dispatch: stay (retry here on the host)")
+        return previous_rc
+    return _attempt(retry, text, auto=auto, previous_rc=previous_rc)
 
 
 # Codex's workspace-write sandbox has no network, so a job that opens even a local test
@@ -425,7 +486,7 @@ def _dispatch(template: str | list[str], task: str, *, target: str | None = None
               timeout: float | None = None, on_start: Callable[[int], None] | None = None) -> int:
     if not template:
         print("dispatch: no command configured for this pool", file=sys.stderr)
-        return 1
+        return 127
     tokens = shlex.split(template) if isinstance(template, str) else list(template)
     if stdin:
         # The task travels on stdin, never argv (deepseek batch: `ask -`).
@@ -456,7 +517,18 @@ def _dispatch(template: str | list[str], task: str, *, target: str | None = None
                 kwargs["stdout"] = stack.enter_context(Path(log).open("w", encoding="utf-8"))
                 kwargs["stderr"] = subprocess.STDOUT
             if on_start is None:
+                if target and log is None:
+                    kwargs.update(capture_output=True, text=True, errors="replace")
                 proc = subprocess.run(argv, env=child_env, **kwargs)
+                if target and log is None:
+                    stdout = getattr(proc, "stdout", "") or ""
+                    stderr = getattr(proc, "stderr", "") or ""
+                    print(stdout, end="", flush=True)
+                    print(stderr, file=sys.stderr, end="", flush=True)
+                    cap = caps.detect_cap(stdout + "\n" + stderr, proc.returncode)
+                    if cap:
+                        caps.record_cap(target, load_pools(), cap, source="dispatch")
+                        return 75
             else:
                 input_text = kwargs.pop("input", None)
                 wait_timeout = kwargs.pop("timeout", None)
@@ -478,7 +550,7 @@ def _dispatch(template: str | list[str], task: str, *, target: str | None = None
         return 124
     except OSError as exc:
         print(f"dispatch failed: {exc}", file=sys.stderr)
-        return 1
+        return 127
     if log is None:
         print(f"dispatch: exit {proc.returncode} in {time.monotonic() - started:.1f}s")
     return proc.returncode
@@ -490,105 +562,72 @@ def cmd_stats(args: argparse.Namespace) -> int:
         rows = report_throughput(Stats())
     elif args.quota:
         rows = report_quota(Stats())
-    elif args.arm:
-        rows = report_arm(router, args.arm)
     else:
-        rows = report_cells(router)
+        rows = report_cells(router, history=args.history)
+        if args.arm:
+            rows = [row for row in rows if row["arm"] == args.arm]
     print(json.dumps(rows, indent=2, sort_keys=True))
     return 0
 
 
-def cmd_outcome(args: argparse.Namespace) -> int:
-    router = _build_router()
-    stats = Stats()
-    decision = _outcome_decision(args, stats)
-    decision_id = decision.get("decision_id") if decision else None
-    # A swarm settles its units as one weighted trial; only the orchestrator that ran
-    # that swarm (route ultra, naming it) may grade them again afterwards.
-    if decision and decision.get("swarm") and decision["swarm"] != getattr(args, "within_swarm", None):
-        raise ValueError(f"decision {decision_id} was settled as part of swarm {decision['swarm']}")
-    shape, tier, arm = args.shape, args.tier, args.arm
-    already = set(decision.get("outcome_events", [])) if decision else set()
-
-    if args.score is not None or args.fix_passes is not None or args.abandoned:
-        score = (args.score if args.score is not None else
-                 score_from_fix_passes(args.fix_passes or 0, abandoned=args.abandoned))
-        previous = decision.get("final_score") if decision else None
-        if previous is None:
-            previous = 1.0 if "accepted" in already else 0.0
-        # A swarm records its units as one trial; regrading one unit moves that
-        # trial by the unit's share of it (--weight), never by a whole reward.
-        weight = getattr(args, "weight", 1.0)
-        record_score(router, shape, tier, arm, score, previous_score=previous,
-                     impression_recorded=_has_trial(decision), weight=weight)
-        events = ["graded"]
-        if args.abandoned:
-            events.append("failed")
-        if getattr(args, "merged", False):
-            # Merge is acceptance metadata; its reward is already in score.
-            for event in OUTCOME_EVENTS["accepted"]:
-                if event not in already and event != "accepted":
-                    router.reward(shape, tier, arm, event, by=weight)
-            events.extend(OUTCOME_EVENTS["accepted"])
-        if decision:
-            stats.annotate(decision_id, events=events, final_score=score, impression_recorded=True,
-                           fix_passes=args.fix_passes, abandoned=args.abandoned,
-                           merged=getattr(args, "merged", False) or decision.get("merged", False))
-            if decision_id:
-                TaskMemory().settle(decision_id, score)
-        print(json.dumps({"recorded": "graded", "decision_id": decision_id,
-                          "arm": arm, "cell": cell_name(shape, tier), "score": score}))
-        return 0
-
-    events = list(OUTCOME_EVENTS[args.outcome])
-    new_events = [e for e in events if e not in already]
-    if decision and not _has_trial(decision):
-        router.observe(shape, tier, arm, [arm])
-    for event in new_events:
-        # Explicit graded feedback remains authoritative even if a caller
-        # later sends a legacy accepted event for bookkeeping.
-        if event != "accepted" or not decision or decision.get("final_score") is None:
-            router.reward(shape, tier, arm, event)
-    if args.outcome == "failed" and decision is None:
-        record_failure(router, shape, tier, arm)
-    if decision:
-        stats.annotate(decision_id, events=events or ["failed"], impression_recorded=True)
-        if decision_id and decision.get("final_score") is None:
-            if "accepted" in already or args.outcome == "accepted":
-                TaskMemory().settle(decision_id, 1.0)
-            elif args.outcome == "failed":
-                TaskMemory().settle(decision_id, 0.0)
-    print(json.dumps({"recorded": args.outcome, "arm": arm,
-                      "cell": cell_name(shape, tier), "decision_id": decision_id,
-                      "events": new_events, "already": sorted(already - {"failed"})}))
+def cmd_repair(args: argparse.Namespace) -> int:
+    print(json.dumps(JsonStorage().repair()))
     return 0
 
 
-def _has_trial(decision: dict | None) -> bool:
-    if decision is None:
-        return False
-    if "impression_recorded" in decision:
-        return decision["impression_recorded"]
-    # Pre-ID logs counted every bandit selection, plus dispatched user pins.
-    return not decision.get("why", "").startswith("veto:") or bool(decision.get("outcome_events"))
-
-
-def _outcome_decision(args: argparse.Namespace, stats: Stats) -> dict | None:
-    if args.decision:
+def _outcome_decision(args: argparse.Namespace, stats: Stats) -> dict:
+    if args.decision is not None:
         decision = stats.decision(args.decision)
-        for name, field in (("shape", "shape"), ("tier", "tier"), ("arm", "chosen")):
-            value = getattr(args, name)
-            if value is not None and value != decision[field]:
+        for name, field in (("shape", "shape"), ("tier", "tier"), ("arm", "chosen"),
+                            ("model", "model"), ("effort", "effort"), ("source", "source")):
+            value = getattr(args, name, None)
+            if value is not None and value != decision.get(field):
                 raise ValueError(f"--{name} does not match decision {args.decision}")
-            setattr(args, name, decision[field])
         return decision
     if not all((args.shape, args.tier, args.arm)):
         raise ValueError("outcome needs --decision or all of --shape, --tier and --arm")
-    if args.arm not in load_pools():
+    pool = load_pools().get(args.arm)
+    if pool is None:
         raise ValueError(f"unknown arm: {args.arm}")
-    decision = next((row for row in reversed(stats.decisions())
-                     if row.get("cell") == cell_name(args.shape, args.tier) and row.get("chosen") == args.arm), None)
-    return stats.identify(decision) if decision is not None else None
+    source = "cs" if args.arm.startswith("claude-work") else args.arm
+    model = pool.model.ident() if args.model in (None, pool.model.name) else args.model
+    direct = Decision(cell_name(args.shape, args.tier), args.shape, args.tier, [args.arm],
+                      args.arm, "direct", model=model, effort=args.effort or pool.effort,
+                      source=args.source or source)
+    stats.record_decision(direct)
+    return asdict(direct)
+
+
+def cmd_outcome(args: argparse.Namespace) -> int:
+    stats, router = Stats(), _build_router()
+    merged = getattr(args, "merged", False)
+    outcome = args.outcome or ""
+    score = args.score
+    if outcome == "abandoned":
+        args.abandoned = True
+    if args.abandoned or args.fix_passes is not None:
+        score = score_from_fix_passes(args.fix_passes or 0, abandoned=args.abandoned)
+    if args.abandoned:
+        outcome = "abandoned"
+    elif merged:
+        outcome = "merged"
+    fields = {}
+    if score is not None:
+        fields.update(fix_passes=args.fix_passes, abandoned=args.abandoned)
+    if outcome == "merged":
+        fields["merged"] = True
+    with state_lock(state_dir()):
+        decision = _outcome_decision(args, stats)
+        if args.retry_task and TaskMemory().fingerprint(args.retry_task) != decision.get("fingerprint"):
+            raise ValueError("retry requires the original brief and working directory")
+        result = settle(router, stats, decision["decision_id"], outcome, score=score,
+                        share=getattr(args, "weight", 1.0),
+                        within_swarm=getattr(args, "within_swarm", None), **fields)
+    print(json.dumps(result), flush=True)
+    if (outcome in ("failed", "abandoned") and args.decision and not decision.get("swarm")
+            and decision.get("exit_code") is not None):
+        return _retry(decision, args.retry_task, auto=decision.get("source") == "auto")
+    return 0
 
 
 def cmd_reseed(args: argparse.Namespace) -> int:
@@ -882,6 +921,8 @@ def _parser(prog: str) -> argparse.ArgumentParser:
 
     s = sub.add_parser("stats")
     s.add_argument("--arm")
+    s.add_argument("--history", action="store_true", help="also show retired models and legacy counts")
+    sub.add_parser("repair", help="back up and clamp impossible counts").set_defaults(func=cmd_repair)
     s.add_argument("--throughput", action="store_true")
     s.add_argument("--quota", action="store_true", help="per arm: quota cost per dispatch and per accepted result")
     s.set_defaults(func=cmd_stats)
@@ -891,6 +932,9 @@ def _parser(prog: str) -> argparse.ArgumentParser:
     o.add_argument("--shape", choices=SHAPES)
     o.add_argument("--tier", choices=TIERS)
     o.add_argument("--arm")
+    o.add_argument("--model", type=_identifier, help="actual model identity for a direct delegation")
+    o.add_argument("--effort", type=_identifier, help="actual reasoning effort for a direct delegation")
+    o.add_argument("--source", type=_identifier, help="direct caller, e.g. codex, kimi or cs")
     feedback = o.add_mutually_exclusive_group()
     feedback.add_argument("--outcome", choices=list(OUTCOME_EVENTS))
     feedback.add_argument("--score", type=_score_arg, help="execution-verified quality in [0, 1]")
@@ -900,6 +944,8 @@ def _parser(prog: str) -> argparse.ArgumentParser:
 
     settle = sub.add_parser("settle", help="settle a decision with execution-grounded feedback")
     settle.add_argument("--decision", required=True)
+    for command in (o, settle):
+        command.add_argument("--retry-task", help="original brief for a delayed failed or abandoned dispatch")
     settle.add_argument("--fix-passes", type=_fix_passes_arg)
     state = settle.add_mutually_exclusive_group()
     state.add_argument("--merged", action="store_true", help="record that the diff was accepted")
@@ -1043,6 +1089,12 @@ def _add_task_flags(p: argparse.ArgumentParser) -> None:
                        help="suppress swarm suggestions")
 
 
+def _identifier(text: str) -> str:
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+:@-]{0,127}", text) or text.endswith(":rewards"):
+        raise argparse.ArgumentTypeError("expected a short identifier")
+    return text
+
+
 def _score_arg(text: str) -> float:
     try:
         return validate_score(float(text))
@@ -1097,7 +1149,7 @@ def _ttl_arg(text: str) -> int:
     return value
 
 
-_SUBCOMMANDS = {"task", "stats", "outcome", "settle", "reseed", "federate", "benchmark", "ship",
+_SUBCOMMANDS = {"task", "stats", "outcome", "settle", "repair", "reseed", "federate", "benchmark", "ship",
                 "swarm", "swarm-log", "swarms", "digest", "ultra", "caps"}
 
 
@@ -1111,7 +1163,9 @@ def _run(argv: list[str] | None, *, auto: bool) -> int:
     parser = _parser("auto" if auto else "route")
     args = parser.parse_args(argv)
     if args.command in ("outcome", "settle"):
-        if args.outcome is None and args.score is None and args.fix_passes is None and not args.abandoned:
+        if args.retry_task and (not args.decision or not (args.abandoned or args.outcome in ("failed", "abandoned"))):
+            parser.error("--retry-task needs a failed or abandoned --decision")
+        if args.outcome is None and args.score is None and args.fix_passes is None and not args.abandoned and not getattr(args, "merged", False):
             parser.error("give --outcome, --score, --fix-passes or --abandoned")
         if args.abandoned and (args.outcome is not None or args.score is not None):
             parser.error("--abandoned cannot be combined with --outcome or --score")

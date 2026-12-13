@@ -1,19 +1,7 @@
-"""The banditry wrapper — one bandit per context cell.
+"""Thompson sampling per shape and tier, with separate evidence for each model.
 
-Cells are named ``route:{shape}:{tier}`` so ``coding:refactor:hard`` learns
-independently of ``batch:classify:trivial``. Arms are the pools. Each arm's
-Beta prior is seeded from the static rule table (``data/priors.toml``):
-favoured pools start at Beta(8, 2), the rest at Beta(2, 8). With
-``algorithm="thompson"`` the cold start behaves exactly like the rules and
-evidence takes over automatically, per cell — there is no "switch to
-adaptive" flag by design.
-
-banditry applies a single global ``alpha``/``beta`` smoothing on top of raw
-counts, so per-arm priors are realised as seeded pseudo-counts in storage:
-with banditry's defaults (alpha=beta=1), seeding 7 rewards in 8 impressions
-yields an effective Beta(8, 2); 1 in 8 yields Beta(2, 8). Seeds are recorded
-under a ``:seed`` key so federation can subtract them and export only real
-observations.
+The storage format includes the prior Beta(a, b) as a-1 successes in
+a+b-2 trials. Only settled evidence contributes beyond these seeds.
 """
 
 from __future__ import annotations
@@ -23,9 +11,8 @@ import random
 from pathlib import Path
 from typing import Iterable
 
-from banditry import Bandit
-
-from .storage import JsonStorage, config_dir
+from .pools import load_pools
+from .storage import JsonStorage, config_dir, evidence_key
 from .shapes import SHAPES
 from .complexity import TIERS
 
@@ -37,9 +24,6 @@ except ImportError:  # Python 3.10
 REWARD_EVENT = "accepted"
 IMPRESSION_EVENT = "impression"
 SEED_EVENT = "seed"
-
-#: Reward events we track, hardest-to-fake first (SPEC sections 6-7).
-REWARD_EVENTS: tuple[str, ...] = ("accepted", "verified", "completed")
 
 
 class Priors:
@@ -139,6 +123,7 @@ class Router:
         priors: Priors | None = None,
         *,
         community: dict[str, dict[str, tuple[float, float]]] | None = None,
+        models: dict[str, str] | None = None,
         rng=None,
     ) -> None:
         self.storage = storage if storage is not None else JsonStorage()
@@ -146,27 +131,34 @@ class Router:
         # Discounted community/team counts, used as extra prior strength:
         # {cell: {arm: (alpha, beta)}}. Local observations grow past it.
         self.community = community or {}
+        self.models = models if models is not None else {
+            arm: pool.model.ident() for arm, pool in load_pools().items()
+        }
         self._rng = rng if rng is not None else random.Random()
 
     # -- bandit construction ----------------------------------------------
 
-    def _bandit(self, cell: str, arms: Iterable[str]) -> Bandit:
-        arms = list(arms)
-        return Bandit(
-            cell,
-            {a: a for a in arms},
-            storage=self.storage,
-            algorithm="thompson",
-            reward_event=REWARD_EVENT,
-            control="claude" if "claude" in arms else arms[0],
-            key_prefix=cell,
-            rng=self._rng,
-        )
+    def key(self, arm: str) -> str:
+        return evidence_key(arm, self.models.get(arm, "unknown"))
+
+    def available(self, shape: str, tier: str, arms: Iterable[str]) -> list[str]:
+        """Quarantine applies only to this cell and the current model."""
+        cell = cell_name(shape, tier)
+        blocked = self.storage.quarantined(cell)
+        candidates = list(arms)
+        usable = [arm for arm in candidates if self.key(arm) not in blocked]
+        if candidates and not usable:
+            names = ", ".join(candidates)
+            raise ValueError(f"{cell} has no usable arm ({names} quarantined). Run route repair.")
+        return usable
+
+    def _known(self, arm: str) -> bool:
+        return self.models.get(arm) not in (None, "", "unknown")
 
     def _seed_prior_counts(self, shape: str, cell: str, arm: str) -> tuple[float, float]:
         """(impressions, rewards) to seed so the effective prior is right.
 
-        banditry adds alpha=beta=1 on top of raw counts, so to land on the
+        The sampler adds alpha=beta=1 on top of raw counts, so to land on the
         rule table's Beta(a, b) we seed a-1 rewards in a-1 + b-1 impressions.
         Community and benchmark-seed counts add prior strength on top of the
         rule seed; they may be fractional (already discounted), so the seed
@@ -184,19 +176,23 @@ class Router:
         return impressions, rewards
 
     def _ensure_seeded(self, shape: str, cell: str, arms: Iterable[str]) -> None:
-        seeds = self.storage.counts(f"{cell}:{SEED_EVENT}")
-        impressions = self.storage.counts(f"{cell}:{IMPRESSION_EVENT}")
-        for arm in arms:
-            if arm in seeds or arm in impressions:
-                continue
-            imps, rewards = self._seed_prior_counts(shape, cell, arm)
-            self.storage.incr(f"{cell}:{IMPRESSION_EVENT}", arm, imps)
-            if rewards:
-                self.storage.incr(f"{cell}:{REWARD_EVENT}", arm, rewards)
-            self.storage.incr(f"{cell}:{SEED_EVENT}", arm, imps)
-            self.storage.incr(f"{cell}:{SEED_EVENT}", f"{arm}:rewards", rewards)
+        with self.storage.transaction():
+            seeds = self.storage.counts(f"{cell}:seed")
+            for arm in set(arms):
+                key = self.key(arm)
+                if not self._known(arm) or key in seeds or (cell, key) in self.storage.problems:
+                    continue
+                imps, rewards = self._seed_prior_counts(shape, cell, arm)
+                self.storage.incr(f"{cell}:impression", key, imps)
+                self.storage.incr(f"{cell}:accepted", key, rewards)
+                self.storage.incr(f"{cell}:seed", key, imps)
+                self.storage.incr(f"{cell}:seed", f"{key}:rewards", rewards)
 
-    def reseed(
+    def reseed(self, arms_for_shape: dict[str, Iterable[str]], *, apply: bool = True) -> list[dict]:
+        with self.storage.transaction():
+            return self._reseed(arms_for_shape, apply=apply)
+
+    def _reseed(
         self, arms_for_shape: dict[str, Iterable[str]], *, apply: bool = True
     ) -> list[dict]:
         """Re-derive every live cell's seed pseudo-counts from the current rules.
@@ -219,11 +215,14 @@ class Router:
                 continue
             shape, tier = parsed
             seeds = self.storage.counts(key)
-            arms = {a for a in seeds if not a.endswith(":rewards")}
+            arms = {a for a in self.models if self.key(a) in seeds}
             arms |= set(arms_for_shape.get(shape, ()))
             for arm in sorted(arms):
-                old_imps = seeds.get(arm, 0.0)
-                old_rewards = seeds.get(f"{arm}:rewards", 0.0)
+                slot = self.key(arm)
+                if not self._known(arm) or (cell, slot) in self.storage.problems:
+                    continue
+                old_imps = seeds.get(slot, 0.0)
+                old_rewards = seeds.get(f"{slot}:rewards", 0.0)
                 new_imps, new_rewards = self._seed_prior_counts(shape, cell, arm)
                 if (old_imps, old_rewards) == (new_imps, new_rewards):
                     continue
@@ -234,10 +233,10 @@ class Router:
                 })
                 if not apply:
                     continue
-                self.storage.incr(f"{cell}:{IMPRESSION_EVENT}", arm, new_imps - old_imps)
-                self.storage.incr(f"{cell}:{REWARD_EVENT}", arm, new_rewards - old_rewards)
-                self.storage.incr(key, arm, new_imps - old_imps)
-                self.storage.incr(key, f"{arm}:rewards", new_rewards - old_rewards)
+                self.storage.incr(f"{cell}:{IMPRESSION_EVENT}", slot, new_imps - old_imps)
+                self.storage.incr(f"{cell}:{REWARD_EVENT}", slot, new_rewards - old_rewards)
+                self.storage.incr(key, slot, new_imps - old_imps)
+                self.storage.incr(key, f"{slot}:rewards", new_rewards - old_rewards)
         return changes
 
     # -- selection and rewards ---------------------------------------------
@@ -254,98 +253,111 @@ class Router:
         quota_adjustment: dict[str, float] | None = None,
         surplus_bonus: dict[str, float] | None = None,
     ) -> str:
-        eligible = list(eligible)
-        if prefer:
-            # A preference bonus realised as a restriction: when any
-            # preferred arm is eligible, the bandit chooses among those only.
-            # Used to land sensitive work on local arms rather than
-            # defaulting to claude (SPEC-ship section 1); claude stays
-            # eligible and is the fallback when no local arm survives.
-            preferred = [a for a in eligible if a in set(prefer)]
-            if preferred:
-                eligible = preferred
-        cell = cell_name(shape, tier)
-        if not eligible:
-            raise ValueError("selection needs at least one eligible arm")
-        self._ensure_seeded(shape, cell, eligible)
+        # Check eligibility and read the distribution from the same locked state.
+        with self.storage.transaction():
+            eligible = self.available(shape, tier, eligible)
+            if not eligible:
+                raise ValueError("selection needs at least one eligible arm")
+            if prefer:
+                # Sensitive tasks prefer local arms when any survive the gates.
+                preferred = set(prefer)
+                eligible = [a for a in eligible if a in preferred] or eligible
+            self._ensure_seeded(shape, cell_name(shape, tier), eligible)
+            posterior = self.posterior(shape, tier)
         # Keep the old keyword as an alias for one release. The new name wins
         # if both are supplied; adjustments are now signed.
         adjustments = quota_adjustment if quota_adjustment is not None else surplus_bonus or {}
-        if neighbours or adjustments:
-            # These are decision-local adjustments, never stored or federated.
-            posterior = self.posterior(shape, tier)
-            for neighbour in neighbours or []:
-                arm = neighbour["arm"]
-                if arm not in eligible:
-                    continue
-                weight = 0.5 * neighbour["similarity"]
-                score = neighbour["score"]
-                a, b = posterior[arm]
-                posterior[arm] = (a + weight * score, b + weight * (1 - score))
+        for arm in eligible:
+            if not self._known(arm):
+                posterior[arm] = self.priors.prior(shape, tier, arm)
+        for neighbour in neighbours or []:
+            arm = neighbour["arm"]
+            if arm not in eligible or not self._known(arm):
+                continue
+            weight = 0.5 * neighbour["similarity"] * neighbour.get("weight", 1)
+            score = neighbour["score"]
+            a, b = posterior[arm]
+            posterior[arm] = (a + weight * score, b + weight * (1 - score))
 
-            def sample(arm: str) -> float:
-                adjustment = adjustments.get(arm, 0.0)
-                return self._rng.betavariate(*posterior[arm]) + min(0.15, max(-0.15, adjustment))
+        def sample(arm: str) -> float:
+            adjustment = adjustments.get(arm, 0.0)
+            return self._rng.betavariate(*posterior[arm]) + min(0.15, max(-0.15, adjustment))
 
-            chosen = max(eligible, key=sample)
-            if record_impression:
-                self.record_impression(shape, tier, chosen)
-            return chosen
-        bandit = self._bandit(cell, eligible)
-        return bandit.select(eligible=eligible, record_impression=record_impression)
+        return max(eligible, key=sample)
+
+    def adjust(self, shape: str, tier: str, arm: str, trials: float, rewards: float) -> None:
+        """Apply one settlement's change in trial mass and earned credit together."""
+        if not self._known(arm):
+            return
+        cell, key = cell_name(shape, tier), self.key(arm)
+        with self.storage.transaction():
+            self._ensure_seeded(shape, cell, [arm])
+            if (cell, key) in self.storage.problems:
+                raise ValueError(f"{cell} {key} is quarantined. Run route repair before settling.")
+            self.storage.incr(f"{cell}:impression", key, trials)
+            self.storage.incr(f"{cell}:accepted", key, rewards)
+            if not self._valid_delta(cell, key):
+                raise ValueError(f"settlement would create impossible counts for {cell} {key}")
+
+    def _valid_delta(self, cell: str, key: str) -> bool:
+        seeds = self.storage.counts(f"{cell}:seed")
+        n = self.storage.counts(f"{cell}:impression")[key] - seeds[key]
+        w = self.storage.counts(f"{cell}:accepted")[key] - seeds[f"{key}:rewards"]
+        return n >= -1e-9 and -1e-9 <= w <= n + 1e-9
 
     def reward(self, shape: str, tier: str, arm: str, event: str = REWARD_EVENT, by: float = 1) -> None:
-        cell = cell_name(shape, tier)
-        self._bandit(cell, [arm]).reward(arm, event, by)
+        """Low-level callers supply a standalone settled score or an audit event."""
+        if event == REWARD_EVENT:
+            if not 0 <= by <= 1:
+                raise ValueError("reward must be between 0 and 1")
+            self.adjust(shape, tier, arm, 1, by)
+        elif self._known(arm):
+            self.storage.incr(f"{cell_name(shape, tier)}:{event}", self.key(arm), by)
 
     def record_impression(self, shape: str, tier: str, arm: str, by: float = 1) -> None:
-        """An impression with no reward — the negative outcome of escalation."""
-        self.storage.incr(f"{cell_name(shape, tier)}:{IMPRESSION_EVENT}", arm, by)
+        """A selection has no quality evidence until settlement."""
+        self.observe(shape, tier, arm, [arm])
 
     def observe(self, shape: str, tier: str, arm: str, arms: Iterable[str]) -> None:
-        """Record a trial the bandit did not choose (a user ``--pool`` pin).
+        """Seed pinned dispatches too. Pending work lives in the decision log."""
+        with self.storage.transaction():
+            self.available(shape, tier, [arm])
+            self._ensure_seeded(shape, cell_name(shape, tier), set(arms) | {arm})
 
-        A pinned dispatch is still evidence about that arm in that cell, but
-        ``select`` never ran, so nothing was seeded or counted. Seed the cell
-        for every arm that could take the shape (so the pinned arm's prior is
-        in place, not just a bare count) and record one impression; the
-        outcome recorded afterwards then lands on a properly seeded arm.
-        """
+    def _counts(self, shape: str, tier: str, *, observed: bool, history: bool = False) -> dict:
         cell = cell_name(shape, tier)
-        self._ensure_seeded(shape, cell, set(arms) | {arm})
-        self.record_impression(shape, tier, arm)
-
-    # -- introspection ------------------------------------------------------
+        snapshot = self.storage.snapshot()
+        seeds = snapshot.counts(f"{cell}:seed")
+        impressions = snapshot.counts(f"{cell}:impression")
+        rewards = snapshot.counts(f"{cell}:accepted")
+        out = {}
+        for key in impressions.keys() | rewards.keys():
+            arm, _, model = key.partition("|")
+            if not history and key != self.key(arm):
+                continue
+            if (cell, key) in snapshot.problems or model == "unknown":
+                continue
+            n, w = impressions.get(key, 0), rewards.get(key, 0)
+            if observed:
+                n -= seeds.get(key, 0)
+                w -= seeds.get(f"{key}:rewards", 0)
+                if n <= 1e-9:
+                    continue
+                # Roundoff only. Impossible observations were quarantined on load.
+                w = min(n, max(0, w))
+                counts = (w, n - w)
+            else:
+                counts = (w + 1, n - w + 1)
+            out[(arm, model) if history else arm] = counts
+        return out
 
     def posterior(self, shape: str, tier: str) -> dict[str, tuple[float, float]]:
-        """Effective Beta(alpha, beta) per arm, priors included."""
-        cell = cell_name(shape, tier)
-        impressions = self.storage.counts(f"{cell}:{IMPRESSION_EVENT}")
-        rewards = self.storage.counts(f"{cell}:{REWARD_EVENT}")
-        out = {}
-        for arm in impressions.keys() | rewards.keys():
-            won = rewards.get(arm, 0)
-            lost = max(impressions.get(arm, 0) - won, 0)
-            out[arm] = (won + 1.0, lost + 1.0)
-        return out
+        return self._counts(shape, tier, observed=False)
 
     def observed_counts(self, shape: str, tier: str) -> dict[str, tuple[float, float]]:
-        """Real observations only — seeded prior pseudo-counts subtracted.
+        """Settled successes and failures, excluding all seeds and other models."""
+        return self._counts(shape, tier, observed=True)
 
-        Returns {arm: (alpha, beta)} of user-observed accepted/not-accepted.
-        Values may be fractional: a swarm's single weighted observation counts
-        as exactly one trial. This is the only data federation may ever see.
-        """
-        cell = cell_name(shape, tier)
-        seeds = self.storage.counts(f"{cell}:{SEED_EVENT}")
-        impressions = self.storage.counts(f"{cell}:{IMPRESSION_EVENT}")
-        rewards = self.storage.counts(f"{cell}:{REWARD_EVENT}")
-        out: dict[str, tuple[float, float]] = {}
-        for arm in impressions.keys() | rewards.keys():
-            seed_imps = seeds.get(arm, 0)
-            seed_rewards = seeds.get(f"{arm}:rewards", 0)
-            alpha = max(rewards.get(arm, 0) - seed_rewards, 0)
-            beta = max(impressions.get(arm, 0) - seed_imps - alpha, 0)
-            if alpha or beta:
-                out[arm] = (alpha, beta)
-        return out
+    def history(self, shape: str, tier: str) -> dict[tuple[str, str], tuple[float, float]]:
+        """Include retired identities. An empty model means unversioned legacy data."""
+        return self._counts(shape, tier, observed=True, history=True)

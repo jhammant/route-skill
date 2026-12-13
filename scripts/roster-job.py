@@ -3,10 +3,11 @@
 
 Jon, 13 Dec 2026: "Make sure this refreshes regularly and keeps working."
 
-Runs `route roster refresh --json` once. Sends one notify line when there is
-something new to say (a proposed ranking change or a new-model candidate it has
-not reported before) and always when the refresh fails or falls back, so a
-silent failure cannot hide for a week the way model-check's did (7-13 Dec).
+Runs `route taste scan --json` and then `route roster refresh --json` once.
+Sends one notify line when there is something new to say (a proposed ranking
+change or a new-model candidate it has not reported before) and always when the
+scan or refresh fails or falls back, so a silent failure cannot hide for a week
+the way model-check's did (7-13 Dec). A scan failure does not stop the refresh.
 Counts and names only; never task text.
 """
 from __future__ import annotations
@@ -34,7 +35,24 @@ def notify(text: str) -> None:
     subprocess.run([NOTIFY, text], check=False, timeout=60)
 
 
+def scan_taste() -> None:
+    problem = None
+    try:
+        proc = subprocess.run([ROUTE, "taste", "scan", "--json"], capture_output=True, text=True, timeout=300)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        problem = f"route roster: taste scan could not run ({type(exc).__name__}) - run route taste scan"
+    else:
+        if proc.returncode != 0:
+            problem = f"route roster: taste scan failed (exit {proc.returncode}) - run route taste scan"
+    if problem:
+        try:
+            notify(problem)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
 def main() -> int:
+    scan_taste()
     try:
         proc = subprocess.run([ROUTE, "roster", "refresh", "--json"], capture_output=True, text=True, timeout=300)
     except (OSError, subprocess.TimeoutExpired) as exc:

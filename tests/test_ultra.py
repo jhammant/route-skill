@@ -271,6 +271,7 @@ def test_full_run_builds_reviews_fixes_integrates_and_settles(repo, fake, monkey
     assert run_id.startswith("create-two-files-20") and run_dir == ultra_dir(run_id)
     assert summary["integration"]["goal_check_passed"] and summary["integration"]["merged"] == ["alpha", "beta"]
     assert summary["merge_command"] == f"git merge --no-ff ultra/{run_id}"
+    assert summary["base_ref"] == "refs/heads/main" and summary["integration"]["result_sha"]
     assert git(repo, "rev-parse", "HEAD").strip() == head_before
     assert git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip() == "main"
     assert git(repo, "status", "--porcelain") == ""
@@ -278,6 +279,7 @@ def test_full_run_builds_reviews_fixes_integrates_and_settles(repo, fake, monkey
     assert {"alpha.txt", "beta.txt"} <= set(branch_files)
     assert git(repo, "show", f"ultra/{run_id}:alpha.txt") == "fixed\n"
     by_id = {row["id"]: row for row in summary["units"]}
+    assert all(row["result_sha"] == git(repo, "rev-parse", row["branch"]).strip() for row in summary["units"])
     assert by_id["alpha"] == {**by_id["alpha"], "arm": "claude-work", "reviewer": "codex",
                               "independence": "cross-family", "confirmed_findings": 1,
                               "advisory_findings": 2, "fix_passes": 1, "state": "merged", "settled": True}

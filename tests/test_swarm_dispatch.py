@@ -318,6 +318,8 @@ def test_cross_model_dispatch_channel_roster_and_real_worktrees(repo, tmp_path, 
     result, directory = summary()
     # Assert
     assert len(result["units"]) == 3 and all(row["accepted"] and row["committed"] for row in result["units"])
+    assert all(row["result_sha"] == subprocess.check_output(
+        ["git", "-C", str(repo), "rev-parse", row["branch"]], text=True).strip() for row in result["units"])
     agents = {argv[0]: (argv, kw) for argv, kw in fake.agents}
     codex, codex_kw = agents["codex"]
     assert codex[:2] == ["codex", "exec"]  # host runs headless too
@@ -500,8 +502,9 @@ def test_outcome_is_one_weighted_trial_and_cannot_be_resettled(repo, tmp_path, o
 def test_needs_context_is_held_and_never_dispatched(repo, tmp_path, offline):
     # Arrange
     fake, _ = offline
-    path = manifest_file(repo, tmp_path, [{**unit("context"), "task": "Continue what we were doing in this conversation"},
+    path = manifest_file(repo, tmp_path, [{**unit("context"), "task": "PRIVATE-HELD-TASK", "needs_context": True},
                                         unit("independent", pool="codex")])
+    path.write_text(json.dumps({**json.loads(path.read_text()), "shared": "PRIVATE-SHARED-CONTEXT"}))
     # Act
     assert run(path, "--no-amail") == 0
     result, directory = summary()
@@ -512,6 +515,10 @@ def test_needs_context_is_held_and_never_dispatched(repo, tmp_path, offline):
     status, _ = live_status()
     assert status["held"] == result["held"]
     assert [row["id"] for row in status["units"]] == ["independent"]
+    metadata = json.loads((directory / "manifest.json").read_text())
+    assert set(metadata) == {"swarm_id", "repo", "base", "base_ref"}
+    assert "PRIVATE-HELD-TASK" not in json.dumps(metadata)
+    assert "PRIVATE-SHARED-CONTEXT" not in json.dumps(metadata)
 
 
 @pytest.mark.parametrize("flags", [[], ["--no-amail"]])

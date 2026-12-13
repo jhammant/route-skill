@@ -76,6 +76,18 @@ def _git(repo: Path, *args: str):
     return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
 
 
+def resolve_base_ref(repo: Path, base: str) -> str | None:
+    """Resolve a branch name at dispatch; pinned commits and tags have no live base branch."""
+    if base != "HEAD":
+        ref = f"refs/heads/{base.removeprefix('refs/heads/')}"
+        return ref if _git(repo, "rev-parse", "--verify", ref).returncode == 0 else None
+    symbolic = _git(repo, "symbolic-ref", "--quiet", "HEAD")
+    if symbolic.returncode:
+        return None
+    branch = symbolic.stdout.strip()
+    return branch if branch.startswith("refs/heads/") else None
+
+
 def load_manifest(source: str | Path | dict) -> dict:
     """Validate a manifest from a path, ``-`` (stdin) or an in-memory dict.
 
@@ -141,6 +153,7 @@ def load_manifest(source: str | Path | dict) -> dict:
     if base.returncode:
         raise ValueError(f"swarm base is not a commit: {manifest['base']}")
     # Create and compare every unit against the same commit, even if HEAD moves during the run.
+    manifest["base_ref"] = resolve_base_ref(repo, str(manifest.get("base_ref") or manifest["base"]))
     manifest["base"] = base.stdout.strip()
     manifest["repo"] = str(repo)
     manifest["slug"] = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:32].rstrip("-") or "swarm"
@@ -538,6 +551,10 @@ def _run_unit(a: Assignment, manifest: dict, directory: Path, args: argparse.Nam
                   "worktree": str(worktree), "agent_rc": agent_rc, "state": state, "accepted": state == "accepted",
                   "wall_clock_s": round(time.monotonic() - started, 2), "log": str(log),
                   "committed": committed, "check_rc": check_rc}
+        if committed:
+            head = _git(worktree, "rev-parse", "--verify", "HEAD")
+            if head.returncode == 0:
+                result["result_sha"] = head.stdout.strip()
         if commit_error:
             result["commit_error"] = commit_error
         live_status.unit(identity, state=state, pid=None,
@@ -643,6 +660,8 @@ def _run_swarm(manifest: dict, args: argparse.Namespace, quota: dict, assignment
             directory.mkdir(parents=True, mode=0o700)  # Refuse same-second ID collisions.
         except FileExistsError:
             raise RuntimeError(f"swarm {swarm_id} already exists at {directory}") from None
+        taste_metadata = {key: manifest.get(key) for key in ("swarm_id", "repo", "base", "base_ref")}
+        atomic_write(directory / "manifest.json", json.dumps(taste_metadata, indent=2) + "\n")
         live_status = SwarmStatus(directory, name=manifest["name"], host=args.host,
             repo=manifest["repo"], route_pid=os.getpid(), held=held, units=[{
                 "id": a.unit["id"], "arm": a.arm, "why": a.plan["why"],

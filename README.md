@@ -180,6 +180,28 @@ A correction replaces the previous contribution for that ID. Verifying a
 host acceptance upgrades its half trial to one. Repeating a grade changes
 nothing. An explicit grade takes precedence over a later acceptance event.
 
+## Taste
+
+Route can also learn from what you keep, without asking you to score another
+model. `route taste scan` looks at recent Ultra and swarm branches. Work on your
+base branch counts as **kept**, including rebase and squash merges with the same
+patch. Kept verdicts wait for a two-day edit window: if you replace more than
+half its added lines during that window, it counts as **kept-edited**. Unlanded
+work is **pending** for 14 days, then **abandoned** if its branch was deleted or
+left untouched. Deleted branches need a recorded result commit; older runs
+without enough git metadata stay pending.
+
+Kept work earns half a successful trial, kept-edited work a quarter, and
+abandoned work half a failed trial. A decision already settled by tests, review
+or another explicit outcome is left alone, and repeat scans record nothing new.
+Pending work records nothing. Use `--dry-run --json` to inspect the verdicts;
+`--since 60d` changes the window. The daily roster job scans before refreshing,
+and still refreshes if the scan fails.
+
+This uses only git metadata in repositories Route dispatched into. It does not
+read mail, chats or documents, and it skips missing repositories and everything
+under `~/dev/orbital`.
+
 ## Direct delegations
 
 **Without `--decision`, every report creates and grades a new decision.**

@@ -401,9 +401,9 @@ def team_intensity(window: dict | None, headroom: str | None, override: str | No
 # -- arms ------------------------------------------------------------------------
 
 def _usable(pools: dict[str, Pool], quota: dict, *, host: str, allow_lower: bool,
-            exclude_families: set[str] = frozenset()) -> list[str]:
+            exclude_families: set[str] = frozenset(), role: str = "research") -> list[str]:
     return [arm for arm in candidates(pools, quota, host=host, allow_lower=allow_lower,
-                                      exclude_families=exclude_families) if supported(arm, pools, host)]
+                                      exclude_families=exclude_families, role=role) if supported(arm, pools, host)]
 
 
 def spread_arms(analysts: list[Analyst], pools: dict[str, Pool], quota: dict, *, host: str,
@@ -1088,13 +1088,14 @@ def _verifier_arms(ctx: _Context, author_arm: str | None, count: int, *,
     Each vote's independence is relative to the actual author. The panel's
     diversity is measured separately, across the arms that answer.
     """
-    usable = _usable(ctx.pools, ctx.quota, host=ctx.host, allow_lower=ctx.allow_lower)
+    usable = _usable(ctx.pools, ctx.quota, host=ctx.host, allow_lower=ctx.allow_lower, role="review")
     if not usable:
         return []
     families = {pool_family(ctx.pools[arm]) for arm in usable}
     if len(families) == 1 and ctx.allow_lower:
         # A lower-ranked fallback may be the only eligible second family.
-        usable += _usable(ctx.pools, ctx.quota, host=ctx.host, allow_lower=True, exclude_families=families)
+        usable += _usable(ctx.pools, ctx.quota, host=ctx.host, allow_lower=True, exclude_families=families,
+                          role="review")
     independence = {arm: review_independence(author_arm, arm, ctx.pools) if author_arm in ctx.pools else "unknown"
                     for arm in usable}
     chosen = list(seated)

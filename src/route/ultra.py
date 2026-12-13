@@ -28,9 +28,11 @@ from types import SimpleNamespace
 from typing import Callable
 
 from . import caps, cli
+from .complexity import is_long_horizon
 from .digest import digest_preamble, write_digest
 from .eligibility import check_pin, gate_keys, is_remote, quota_provider
 from .pools import Pool, pool_family, pools_for_host
+from .roster import role_for
 from .sensitive import detect_sensitive
 from .storage import atomic_write, state_dir
 from .swarm import provider_slots
@@ -284,11 +286,12 @@ def capped_out(run: Run, doing: str, pools: dict[str, Pool], quota: dict, host: 
         seen.setdefault(event["arm"], caps.describe(event))
     resets = sorted({(event["resets_at"], event["resets"]) for event in events if event.get("resets_at")})
     # --pool pins this run; a pool outside the pin that still has quota is the first thing to try.
-    unpinned = [arm for arm in candidates(pools, quota, host=host, allow_lower=allow_lower)
+    unpinned = [arm for arm in candidates(pools, quota, host=host, allow_lower=allow_lower, role="planning")
                 if arm not in pinned([arm], "planner")]
     # --allow-lower-models is for the Sonnet/Kimi class; a free or local arm is not a planner to suggest.
-    lower = [] if allow_lower else [arm for arm in candidates(pools, quota, host=host, allow_lower=True)
-                                    if model_rank(pools[arm]) >= 1]
+    lower = [] if allow_lower else [arm for arm in candidates(pools, quota, host=host, allow_lower=True,
+                                                              role="planning")
+                                    if model_rank(pools[arm], "planning") >= 1]
     advice = (f"Rerun with --pool {unpinned[0]}" if unpinned else
               f"Rerun with --allow-lower-models ({lower[0]} has quota)" if lower else "")
     if resets:
@@ -599,7 +602,8 @@ def _carry_review_tests(review_wt: Path, unit_wt: Path, unit_id: str, *, branch:
 def _another_reviewer(tried: list[str], author: str, pools: dict[str, Pool], quota: dict, host: str,
                       allow_lower: bool) -> str | None:
     """A second reviewer after the first failed to deliver: cross-family if there is one."""
-    others = candidates(pools, quota, host=host, allow_lower=allow_lower, exclude_arms=set(tried) | {author})
+    others = candidates(pools, quota, host=host, allow_lower=allow_lower, role="review",
+                        exclude_arms=set(tried) | {author})
     if not others:
         return None
     family = pool_family(pools[author]) if author in pools else ""
@@ -673,16 +677,18 @@ def _review_unit(run: Run, unit: dict, row: dict, pools: dict[str, Pool], quota:
 
 
 def _pick_fixer(pass_no: int, previous: list[str], author: str, pools: dict[str, Pool], quota: dict,
-                host: str, allow_lower: bool) -> str | None:
+                host: str, allow_lower: bool, tier: str, horizon: str) -> str | None:
     """The author fixes first; the second pass goes to a different model.
 
     An author that could not fix its own work gets a sibling from its family
     (same strengths, fresh eyes); a stranger that failed gives way to the best arm left.
     """
     if pass_no == 1 or not previous:
-        return pick("fixer", pools, quota, host=host, author_arm=author, allow_lower=allow_lower)
+        return pick("fixer", pools, quota, host=host, author_arm=author, allow_lower=allow_lower,
+                    tier=tier, horizon=horizon)
     first = previous[-1]
-    usable = pinned(candidates(pools, quota, host=host, allow_lower=allow_lower), "fixer")
+    usable = pinned(candidates(pools, quota, host=host, allow_lower=allow_lower,
+                               role=role_for("coding:debug", tier, horizon)), "fixer")
     others = [arm for arm in usable if arm != first]
     if not others:
         # The first fixer again, unless it has since hit a usage cap (which takes it out of ``usable``).
@@ -717,8 +723,10 @@ def _fix_unit(run: Run, unit: dict, row: dict, confirmed: list[Finding], pools: 
     outstanding = list(confirmed)
     fixers: list[str] = []
     reason = ""
+    tier = unit.get("tier") or "moderate"
+    horizon = "long" if is_long_horizon(unit.get("task", "")) else "short"
     for pass_no in range(1, MAX_FIX_PASSES + 1):
-        fixer = _pick_fixer(pass_no, fixers, author, pools, quota, host, allow_lower)
+        fixer = _pick_fixer(pass_no, fixers, author, pools, quota, host, allow_lower, tier, horizon)
         if fixer is None:
             reason = "no fixer with quota"
             break
@@ -730,7 +738,7 @@ def _fix_unit(run: Run, unit: dict, row: dict, confirmed: list[Finding], pools: 
         answered, rc, _ = _dispatch_role(
             run, "fixer", f"fixing {unit_id}", fixer, pools, quota, host, prompt, worktree,
             f"fix-{unit_id}-{pass_no}.log", FIX_TIMEOUT,
-            lambda: _pick_fixer(pass_no, fixers[:-1], author, pools, quota, host, allow_lower))
+            lambda: _pick_fixer(pass_no, fixers[:-1], author, pools, quota, host, allow_lower, tier, horizon))
         if answered is None:
             fixers.pop()
             run.unit(unit_id, fix_passes=pass_no - 1, fixers=list(fixers))
@@ -783,7 +791,8 @@ def _rebuild_unit(run: Run, unit: dict, row: dict, manifest: dict, pools: dict[s
     doing = f"building {unit_id}"
 
     def again() -> str | None:
-        return pick("worker", pools, quota, tier=unit.get("tier") or "moderate", host=host, allow_lower=allow_lower)
+        return pick("worker", pools, quota, tier=unit.get("tier") or "moderate", host=host, allow_lower=allow_lower,
+                    shape=unit.get("shape"), horizon="long" if is_long_horizon(unit.get("task", "")) else "short")
 
     event = run.cap_hit("worker", doing, capped_arm, caps.Cap.from_dict(row["capped"]), pools, quota)
     arm = again()
@@ -1269,7 +1278,8 @@ def _execute(run: Run, goal: str, repo: Path, base: str, base_sha: str, context:
     run.step("assigning", "choosing an arm per unit")
     arms: dict[str, str] = {}
     for unit in plan.units:
-        arm = pick("worker", pools, quota, tier=unit.tier or "moderate", host=host, allow_lower=allow_lower)
+        arm = pick("worker", pools, quota, tier=unit.tier or "moderate", host=host, allow_lower=allow_lower,
+                   shape=unit.shape, horizon="long" if is_long_horizon(unit.task) else "short")
         if arm is None:
             with run.lock:
                 run.progress["held"].append({"id": unit.id, "reason": "no usable model has quota"})

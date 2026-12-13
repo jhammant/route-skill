@@ -1,0 +1,166 @@
+{
+  "attempted": "2026-12-13",
+  "failed": [],
+  "scores": [
+    {
+      "benchmark": "codereviewbench",
+      "name": "gpt-6.3-astra",
+      "value": 61.33,
+      "url": "https://raw.githubusercontent.com/kodustech/codereviewbench/main/src/lib/data/leaderboard.json",
+      "published": "2026-12-12",
+      "fetched": "2026-12-13",
+      "source": "codereviewbench",
+      "model": "gpt-6.3-astra"
+    },
+    {
+      "benchmark": "codereviewbench",
+      "name": "kimi-k3.1-pro",
+      "value": 55.27,
+      "url": "https://raw.githubusercontent.com/kodustech/codereviewbench/main/src/lib/data/leaderboard.json",
+      "published": "2026-11-07",
+      "fetched": "2026-12-13",
+      "source": "codereviewbench",
+      "model": "k3.1-pro"
+    },
+    {
+      "benchmark": "codereviewbench",
+      "name": "muse-ember-1.1",
+      "value": 44.28,
+      "url": "https://raw.githubusercontent.com/kodustech/codereviewbench/main/src/lib/data/leaderboard.json",
+      "published": "2026-12-10",
+      "fetched": "2026-12-13",
+      "source": "codereviewbench",
+      "model": null
+    },
+    {
+      "benchmark": "codereviewbench",
+      "name": "glm-5.3",
+      "value": 39.27,
+      "url": "https://raw.githubusercontent.com/kodustech/codereviewbench/main/src/lib/data/leaderboard.json",
+      "published": "2026-11-08",
+      "fetched": "2026-12-13",
+      "source": "codereviewbench",
+      "model": "z-ai/glm-5.3"
+    },
+    {
+      "benchmark": "codereviewbench",
+      "name": "deepseek-v4.1-flash",
+      "value": 37.05,
+      "url": "https://raw.githubusercontent.com/kodustech/codereviewbench/main/src/lib/data/leaderboard.json",
+      "published": "2026-11-07",
+      "fetched": "2026-12-13",
+      "source": "codereviewbench",
+      "model": "deepseek/deepseek-v4.1-flash"
+    },
+    {
+      "benchmark": "codereviewbench",
+      "name": "gpt-6.1-sol",
+      "value": 36.22,
+      "url": "https://raw.githubusercontent.com/kodustech/codereviewbench/main/src/lib/data/leaderboard.json",
+      "published": "2026-11-07",
+      "fetched": "2026-12-13",
+      "source": "codereviewbench",
+      "model": "gpt-6.1-sol"
+    },
+    {
+      "benchmark": "codereviewbench",
+      "name": "amazon-ergo-1.0",
+      "value": 35.01,
+      "url": "https://raw.githubusercontent.com/kodustech/codereviewbench/main/src/lib/data/leaderboard.json",
+      "published": "2026-12-02",
+      "fetched": "2026-12-13",
+      "source": "codereviewbench",
+      "model": "amazon/ergo-1.0"
+    },
+    {
+      "benchmark": "codereviewbench",
+      "name": "glm-5.3-flash",
+      "value": 34.47,
+      "url": "https://raw.githubusercontent.com/kodustech/codereviewbench/main/src/lib/data/leaderboard.json",
+      "published": "2026-11-08",
+      "fetched": "2026-12-13",
+      "source": "codereviewbench",
+      "model": "z-ai/glm-5.3-flash"
+    },
+    {
+      "benchmark": "codereviewbench",
+      "name": "claude-opus-5.5",
+      "value": 33.89,
+      "url": "https://raw.githubusercontent.com/kodustech/codereviewbench/main/src/lib/data/leaderboard.json",
+      "published": "2026-11-09",
+      "fetched": "2026-12-13",
+      "source": "codereviewbench",
+      "model": "claude-opus-5-5"
+    },
+    {
+      "benchmark": "codereviewbench",
+      "name": "claude-sonnet-5.5",
+      "value": 31.16,
+      "url": "https://raw.githubusercontent.com/kodustech/codereviewbench/main/src/lib/data/leaderboard.json",
+      "published": "2026-11-07",
+      "fetched": "2026-12-13",
+      "source": "codereviewbench",
+      "model": "claude-sonnet-5-5"
+    },
+    {
+      "benchmark": "codereviewbench",
+      "name": "muse-spark-1.2",
+      "value": 29.17,
+      "url": "https://raw.githubusercontent.com/kodustech/codereviewbench/main/src/lib/data/leaderboard.json",
+      "published": "2026-11-07",
+      "fetched": "2026-12-13",
+      "source": "codereviewbench",
+      "model": "meta/muse-spark-1.2"
+    },
+    {
+      "benchmark": "codereviewbench",
+      "name": "deepseek-v4-pro",
+      "value": 27.31,
+      "url": "https://raw.githubusercontent.com/kodustech/codereviewbench/main/src/lib/data/leaderboard.json",
+      "published": "2026-11-07",
+      "fetched": "2026-12-13",
+      "source": "codereviewbench",
+      "model": "deepseek-v4-pro"
+    },
+    {
+      "benchmark": "codereviewbench",
+      "name": "qwen3.8-27b",
+      "value": 21.99,
+      "url": "https://raw.githubusercontent.com/kodustech/codereviewbench/main/src/lib/data/leaderboard.json",
+      "published": "2026-11-09",
+      "fetched": "2026-12-13",
+      "source": "codereviewbench",
+      "model": "qwen/qwen3.8-27b"
+    },
+    {
+      "benchmark": "codereviewbench",
+      "name": "minimax-m3",
+      "value": 17.74,
+      "url": "https://raw.githubusercontent.com/kodustech/codereviewbench/main/src/lib/data/leaderboard.json",
+      "published": "2026-11-08",
+      "fetched": "2026-12-13",
+      "source": "codereviewbench",
+      "model": "minimax/minimax-m3"
+    },
+    {
+      "benchmark": "codereviewbench",
+      "name": "gemini-3.8-flash",
+      "value": 12.77,
+      "url": "https://raw.githubusercontent.com/kodustech/codereviewbench/main/src/lib/data/leaderboard.json",
+      "published": "2026-11-07",
+      "fetched": "2026-12-13",
+      "source": "codereviewbench",
+      "model": "google/gemini-3.8-flash"
+    },
+    {
+      "benchmark": "codereviewbench",
+      "name": "gpt-6-luna",
+      "value": 5.54,
+      "url": "https://raw.githubusercontent.com/kodustech/codereviewbench/main/src/lib/data/leaderboard.json",
+      "published": "2026-11-07",
+      "fetched": "2026-12-13",
+      "source": "codereviewbench",
+      "model": "gpt-6-luna"
+    }
+  ]
+}

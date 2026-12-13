@@ -58,6 +58,7 @@ class Decision:
     no_quota: bool = False
     context: str = "brief"
     allow_network: bool = False
+    horizon: str = "short"
 
 
 PENDING_SECONDS = 7 * 24 * 60 * 60

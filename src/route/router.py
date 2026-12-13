@@ -252,7 +252,8 @@ class Router:
         neighbours: list[dict] | None = None,
         quota_adjustment: dict[str, float] | None = None,
         surplus_bonus: dict[str, float] | None = None,
-        model_ranks: dict[str, int] | None = None,
+        model_ranks: dict[str, float] | dict[str, tuple] | None = None,
+        prefer_strength: bool = False,
     ) -> str:
         # Check eligibility and read the distribution from the same locked state.
         with self.storage.transaction():
@@ -286,6 +287,11 @@ class Router:
         draws = {arm: self._rng.betavariate(*posterior[arm]) for arm in eligible}
         winner = max(eligible, key=draws.get)
         ranks = model_ranks or {}
+        if prefer_strength:
+            # Keep the winning cell distribution. Among identical distributions
+            # the role roster decides quality before quota can break a tie.
+            equivalent = [arm for arm in eligible if posterior[arm] == posterior[winner]]
+            winner = max(equivalent, key=lambda arm: ranks[arm])
         peers = (arm for arm in eligible if posterior[arm] == posterior[winner]
                  and ranks.get(arm) == ranks.get(winner))
         return max(peers, key=lambda arm: (adjustments.get(arm, 0.0), draws[arm]))

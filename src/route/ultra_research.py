@@ -36,7 +36,7 @@ from .pools import Pool, pools_for_host
 from .swarm_dispatch import signal_tree
 from .storage import atomic_write, config_dir
 from .ultra_plan import _marked_block
-from .ultra_select import candidates, dispatch_template, model_rank, pick
+from .ultra_select import candidates, dispatch_template, pick
 
 try:
     import tomllib
@@ -783,9 +783,11 @@ def supported(arm: str, pools: dict[str, Pool], host: str) -> bool:
 
 def lead_arm(role: str, pools: dict[str, Pool], quota: dict, *, host: str, allow_lower: bool) -> str | None:
     """``pick`` for a planner or synthesizer, else the best arm whose command can be made read-only."""
-    arm = pick(role, pools, quota, host=host, allow_lower=allow_lower)
+    shape = "orchestration" if role == "planner" else "writing"
+    arm = pick(role, pools, quota, host=host, allow_lower=allow_lower, shape=shape)
     if arm is not None and not supported(arm, pools, host):
-        arm = next((other for other in candidates(pools, quota, host=host, allow_lower=allow_lower)
+        arm = next((other for other in candidates(pools, quota, host=host, allow_lower=allow_lower,
+                                                   role="planning" if role == "planner" else "writing")
                     if supported(other, pools, host)), None)
     return arm
 
@@ -797,16 +799,17 @@ def worker_arm(pools: dict[str, Pool], quota: dict, *, tier: str, host: str, all
     The first choice is ``pick``'s own; after it (or on retry) the remaining
     candidates are walked in their order with the same tier preference.
     """
-    first = pick("worker", pools, quota, tier=tier, host=host, allow_lower=allow_lower) if not exclude else None
+    first = pick("worker", pools, quota, tier=tier, host=host, allow_lower=allow_lower,
+                 shape="research") if not exclude else None
     if first is not None and first not in exclude and supported(first, pools, host):
         return first
     skipped = set(exclude) | ({first} if first is not None else set())
-    usable = [arm for arm in candidates(pools, quota, host=host, allow_lower=allow_lower, exclude_arms=skipped)
+    usable = [arm for arm in candidates(pools, quota, host=host, allow_lower=allow_lower, exclude_arms=skipped,
+                                        role="research", worker_tier=tier)
               if supported(arm, pools, host)]
     if not usable:
         return None
-    preferred = 3 if tier in {"hard", "open-ended"} else 2
-    return next((arm for arm in usable if model_rank(pools[arm]) == preferred), usable[0])
+    return usable[0]
 
 
 # -- plan ------------------------------------------------------------------------

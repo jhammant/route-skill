@@ -20,7 +20,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import caps, cli
+from . import caps, cli, roster
 from .complexity import TIERS
 from .eligibility import quota_provider
 from .memory import TaskMemory
@@ -183,6 +183,8 @@ def assign_units(manifest: dict, args: argparse.Namespace, quota: dict) -> tuple
     counts: Counter = Counter()
     provider_counts: Counter = Counter()
     advice = getattr(quota, "parallelism", {})
+    if not getattr(args, "plan_only", False):
+        roster.current()  # Apply due changes once before the read-only unit plans.
     for unit in manifest["units"]:
         text = "\n\n".join(part for part in (manifest["shared"], unit["task"]) if part)
         opts = _options(args, manifest, unit)
@@ -190,7 +192,8 @@ def assign_units(manifest: dict, args: argparse.Namespace, quota: dict) -> tuple
         if ctx.result.veto and ctx.result.veto.name != "user-pin":
             held.append({"id": unit["id"], "reason": f"{plan['why']}: {plan['veto']['reason']}"})
             continue
-        cell = (plan["shape"], plan["tier"], plan["data_class"], opts.pool)
+        role = roster.role_for(plan["shape"], plan["tier"], plan["horizon"])
+        cell = (plan["shape"], plan["tier"], role, plan["data_class"], opts.pool)
 
         def has_room(arm):
             provider = quota_provider(arm, ctx.pools)

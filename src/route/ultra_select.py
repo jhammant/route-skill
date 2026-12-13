@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import re
 
-from .eligibility import gate_keys, quota_keys
-from .pools import Pool, pool_family
+from .eligibility import apply_backstop, gate_keys, pool_ready, quota_keys
+from .pools import Pool, fallback_rank, pool_family
+from .roster import LONG, Priority, active_ranks, role_for
 from .surplus import load_surplus_k, weekly_adjustment
 
 ULTRA_MIN_RANK = 2
@@ -29,30 +30,10 @@ def pinned(arms: list[str], role: str) -> list[str]:
     return [arm for arm in arms if arm in PIN]
 
 
-def model_rank(pool: Pool) -> int:
-    """An explicit pools.toml rank wins; otherwise pinned tier words outrank arm defaults."""
-    if pool.rank is not None:
-        return pool.rank
-    name, model = pool.name.lower(), pool.model.name.lower()
-    words = set(re.findall(r"[a-z0-9]+", model))
-    if "fable" in words:
-        return 3
-    if "opus" in words:
-        return 2
-    if words & {"sonnet", "kimi"}:
-        return 1
-    if "haiku" in words:
-        return 0
-    # Codex's pinned OpenAI model retains its existing rank-two tier.
-    if name == "codex" and (words & {"gpt", "codex"}
-                             or any(re.fullmatch(r"o\d+", word) for word in words)):
-        return 2
-    if model in {"", "unknown", "claude"}:
-        if name in {"claude-work", "claude", "codex"}:
-            return 2
-        if name == "kimi":
-            return 1
-    return 0
+def model_rank(pool: Pool, role: str | None = None) -> float:
+    """Manual overrides win even while a changed roster awaits approval."""
+    ranks = active_ranks(role, {pool.name: pool})
+    return ranks[pool.name].rank if ranks else fallback_rank(pool)
 
 
 def model_label(pool: Pool) -> str:
@@ -83,6 +64,8 @@ def candidates(
     allow_lower: bool = False,
     exclude_families: set[str] = frozenset(),
     exclude_arms: set[str] = frozenset(),
+    role: str | None = None,
+    worker_tier: str | None = None,
 ) -> list[str]:
     """Apply account and model-window gates before allowing weaker fallback arms.
 
@@ -90,6 +73,7 @@ def candidates(
     just before reset. Without one, low headroom still beats a local projection.
     """
     k = _pace_coefficient(quota)
+    ranks = active_ranks(role, pools)
     ranked = []
     for arm, pool in pools.items():
         if arm in exclude_arms or pool_family(pool) in exclude_families:
@@ -98,15 +82,30 @@ def candidates(
         headroom = [quota.get(key, "ok") for key in gate_keys(arm, pools)]
         if "critical" in headroom:
             continue
-        rank = model_rank(pool)
+        priority = ranks[arm] if ranks else Priority(fallback_rank(pool), True, True)
+        rank = priority.rank
+        if ranks:
+            # Benchmarks must not silently opt a run into a metered backstop.
+            if pool.cost == "paid" and pool.rank is None and not allow_lower:
+                continue
+            if (rank < ULTRA_MIN_RANK and not allow_lower) or not pool_ready(pool):
+                continue
         keys = quota_keys(arm, pools)
         adjustment = weekly_adjustment(keys, quota, k)
         low = "low" in headroom
         paced = k > 0 and any(key in getattr(quota, "pace", {}) for key in keys)
-        ranked.append((-rank, low and not paced, -adjustment, low, arm == host, arm))
-    best = [item for item in ranked if -item[0] >= ULTRA_MIN_RANK]
+        ranked.append((priority, low and not paced, -adjustment, low, arm == host, arm))
+    if ranks:
+        survivors = apply_backstop([item[-1] for item in ranked], pools)
+        ranked = [item for item in ranked if item[-1] in survivors]
+    best = [item for item in ranked if item[0].rank >= ULTRA_MIN_RANK]
     usable = best if best else (ranked if allow_lower else [])
-    return [item[-1] for item in sorted(usable)]
+    ordered = sorted(usable, key=lambda item: item[1:])
+    ordered.sort(key=lambda item: item[0], reverse=True)
+    if worker_tier and not ranks:
+        preferred = 3 if worker_tier in {"hard", "open-ended"} else ULTRA_MIN_RANK
+        ordered.sort(key=lambda item: item[0].rank != preferred)
+    return [item[-1] for item in ordered]
 
 
 def pick(
@@ -118,24 +117,25 @@ def pick(
     host: str = "claude",
     author_arm: str | None = None,
     allow_lower: bool = False,
+    shape: str | None = None,
+    horizon: str = "short",
 ) -> str | None:
     """Spend the strongest models on hard work and keep reviews independent.
 
-    Selection only reads pools, quota (including weekly windows) and the run's
-    pin; rankings are local. Concurrent callers share no counters or leases.
+    Selection reads the active local roster, quota and the run's pin.
     Dispatch must enforce the chosen arm's parallel_limit separately.
     """
     if role not in {"planner", "worker", "reviewer", "fixer", "integrator"}:
         raise ValueError(f"unknown ultra role: {role}")
     excluded = {author_arm} if role == "reviewer" and author_arm is not None else set()
+    task_role = {"planner": "planning", "reviewer": "review", "integrator": LONG}.get(role)
+    if shape or not task_role:
+        task_role = role_for(shape or "coding:implement", tier, horizon)
     available = pinned(candidates(pools, quota, host=host, allow_lower=allow_lower,
-                                  exclude_arms=excluded), role)
+                                  exclude_arms=excluded, role=task_role,
+                                  worker_tier=tier if role == "worker" else None), role)
     if not available:
         return None
-    if role == "worker":
-        preferred_rank = 3 if tier in {"hard", "open-ended"} else ULTRA_MIN_RANK
-        return next((arm for arm in available if model_rank(pools[arm]) == preferred_rank),
-                    available[0])
     if author_arm is not None and role in {"reviewer", "fixer"}:
         family = pool_family(pools[author_arm])
         if role == "reviewer":

@@ -198,10 +198,45 @@ settings. Use `--model` for the full identity if it differs, and `--effort`
 when the delegate overrode the configured effort. Unspecified effort is
 recorded as `default`. These flags describe a run and do not change it.
 
+## Roster
+
+`route roster` shows the order for planning, long-horizon coding, single-shot
+coding, review, writing and research. Add `--json` for the evidence behind
+each arm and any pending proposal. Implementation, refactoring, debugging
+and tests use long-horizon coding for hard, open-ended or long tasks.
+Other coding tasks in those shapes use single-shot coding. Batch jobs
+keep their cost rules.
+
+Run `route roster refresh` once to activate the preview. Route then checks
+for new Modelcheck scores, model pins and settled results as you use it.
+Refresh also lists stronger releases in the same family. It never edits
+`pools.toml`.
+
+Public scores move toward 50 when evidence is thin. Exported role scores
+age from their newest result, with full evidence through day 60 and a
+gradual drop to 25% by day 240. For a missing role,
+Route averages the model's other public strengths by evidence, then
+shrinks that estimate toward 50 using half their mean evidence. With no
+public results, tiers 3, 2, 1 and 0 start at 60, 55, 45 and 40. This keeps
+the two lower tiers below Ultra's default cutoff. Your own results for
+the current model get half the weight at 20 trials and more as you go.
+
+Strength comes first. Ties favour measured results, then estimates from
+other roles, then fallbacks. A manual `rank` in `pools.toml` wins and is marked `manual`.
+Ultra and retries use the role order. For normal routing it separates
+arms with identical bandit evidence before quota pace breaks ties.
+
+An order change takes effect on first use after 48 consecutive hours with
+at least 0.5 evidence or 20 trials for **each** arm that moves in that role.
+If a proposal starts with thin evidence, the clock starts when it qualifies.
+`route roster hold` freezes the order until `route roster apply` accepts
+the proposal. Use `apply` to accept early or when the evidence is thin.
+
 ## One retry
 
 If an unpinned delegation fails, Route checks eligibility again and tries
-the next stronger eligible arm by configured `strength`. The new arm must
+the next stronger eligible arm for that role, falling back to configured
+`strength` without a roster. The new arm must
 also have been eligible in the original plan. Privacy, quota and cost gates
 still apply. A pin stays pinned. `auto` runs the retry immediately. `route`
 asks before another delegation. If the host is next, `stay` hands the retry
@@ -361,7 +396,7 @@ route ultra "Add rate limiting to src/api/, stdlib only. Goal check: pytest -q t
 1. A top model plans the goal into independent units, each with its own check.
 2. The units run as a swarm (below) on the best models in whichever pools have
    quota: Fable, Opus, the second Claude account, Codex, and your own account
-   when it has headroom. Sonnet and Kimi join only with `--allow-lower-models`,
+   when it has headroom. Arms below rank 2 join only with `--allow-lower-models`
    and only when nothing better has quota.
    If the worker and check both succeed but the branch is still at the base
    commit, Ultra reports `no-change`. This also applies to a replacement
@@ -548,13 +583,11 @@ A higher rank always wins. A live `burn` signal can put a `low` pool first
 just before reset. Without pace advice, `ok` still goes before `low`.
 `critical` headroom always removes an arm from ultra.
 
-The rank comes from the model's name (Fable 3; Opus and Codex 2; Sonnet and
-Kimi 1) unless the arm sets `rank` (0 to 3) in `pools.toml`. Set it when a model
-has caught up with or passed what its name suggests: a new Codex model as strong
-as Fable, a new vendor, a local model that has improved. For example,
-`rank = 3` on the `codex` arm makes it a peer of Fable, and then the weekly pace
-decides which of the two plans, builds and reviews. A rank outside 0 to 3 is an
-error.
+The [roster](#roster) maps strengths of 0, 25, 50 and 100 to ranks 0, 1,
+2 and 3, with fractional ranks in between. Without a roster Ultra falls
+back to the name (Fable 3, Opus and Codex 2, Sonnet and Kimi 1). Set
+`rank = 3` on an arm in `pools.toml` to put it in the top tier for every
+role. Manual ranks must be whole numbers from 0 to 3.
 
 So use /ultra for builds and `/ultra --research` for research rather than the
 built-in ultracode: its workflow agents always bill the session's own account,

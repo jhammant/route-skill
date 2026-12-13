@@ -1,8 +1,6 @@
 """Explicit-only detection of sensitive tasks (SPEC-ship section 1).
 
-Sensitivity is NEVER inferred from content heuristics: a false negative
-silently sends private data to a third party, and no regex is worth that
-risk. Three explicit signals only:
+This module checks three explicit signals:
 
 1. ``--sensitive`` on the command line.
 2. A ``sensitive: true`` field on a task passed programmatically.
@@ -10,10 +8,8 @@ risk. Three explicit signals only:
    ``paths = ["~/dev/clients/*", "~/Documents/finance/*"]``. A task naming a
    file under one of those paths is sensitive.
 
-The old content-matching regex in ``eligibility.detect_veto`` keeps firing
-as an ADDITIONAL safety net (it conservatively pins the task to ``claude``),
-but it must never be the only signal a user relies on. When unsure, the user
-marks it.
+The CLI checks for pasted credentials separately so that overriding a
+credential match cannot clear an explicit signal.
 """
 
 from __future__ import annotations

@@ -413,8 +413,8 @@ def _record_scope(run: Run, unit: dict, row: dict, base_sha: str) -> list[str]:
 def _context(run: Run, context: str, session: str | None) -> str:
     """The note every prompt carries about the conversation; brief carries nothing.
 
-    A digest that looks like it holds credentials or private data is deleted and
-    the run degrades to brief: what the workers never see cannot leak.
+    A suspected credential or configured sensitive path causes the digest
+    to be deleted and the run to fall back to brief.
     """
     record = {"requested": context, "level": "brief", "note": ""}
     with run.lock:

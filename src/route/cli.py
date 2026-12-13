@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shlex
 import signal
 import subprocess
@@ -59,6 +60,11 @@ from .stats import report_quota, Decision, Stats, report_arm, report_cells, repo
 from .storage import JsonStorage
 from .surplus import load_surplus_k, quota_adjustment
 from .swarm import detect_swarm, plan_swarm
+
+_PRIVATE_TOPIC_RE = re.compile(
+    r"\.env\b|\b(?:private data|personal data|pii|customer data|medical|financial records)\b",
+    re.IGNORECASE,
+)
 
 
 def _build_router() -> Router:
@@ -111,9 +117,6 @@ def plan_task(text: str, opts: argparse.Namespace, *, quota=None, exclude=(),
     else:
         quota_status = "unavailable: quotamax returned no data — no arm removed"
 
-    # dataClass: 'open' by default, 'sensitive' only on an explicit signal
-    # (--sensitive, a sensitive:true task field, or the sensitive.toml path
-    # allowlist). Never inferred from content heuristics.
     open_data = getattr(args, "open_data", False)
     if open_data and (args.sensitive or args.private):
         raise PlanningError("--open contradicts --sensitive/--private: pick one", 2)
@@ -125,8 +128,8 @@ def plan_task(text: str, opts: argparse.Namespace, *, quota=None, exclude=(),
         # sensitive.toml is the user's own explicit config: it outranks a per-task flag.
         raise PlanningError("--open cannot override a path listed in sensitive.toml; "
                             "edit that file if the path is no longer sensitive", 2)
-    # Keep the regex guess separate from a flag or sensitive.toml. A pin can
-    # override the guess for routing, but only --open clears it for Jev and networking.
+    # A pin can override a credential match for routing. Only --open clears
+    # the match for Jev and networking. Explicit signals take precedence.
     private_cue = not marked_sensitive and probably_private(text)
     safety_net_overridden = open_data and private_cue
     auto_sensitive = not open_data and private_cue
@@ -243,6 +246,8 @@ def plan_task(text: str, opts: argparse.Namespace, *, quota=None, exclude=(),
         "surplus_bonus": adjustments,  # deprecated signed alias for one release
         "neighbours": neighbours,
     }
+    if _PRIVATE_TOPIC_RE.search(text):
+        plan["cues"] = ["private-topic"]
     if classification.confidence == "low":
         plan["suggest"] = "pass --shape <shape> --tier <tier>"
     if result.removed_by_sensitivity:
@@ -934,7 +939,7 @@ def _parser(prog: str) -> argparse.ArgumentParser:
     u.add_argument("--base", default="HEAD", help="revision the units and ultra/<run-id> start from")
     u.add_argument("--context", choices=["brief", "digest"], default="brief",
                    help="what workers get beyond the goal: brief (nothing) or digest (this conversation "
-                        "minus tool output; refused when it looks private)")
+                        "minus tool output, screened for credentials and configured sensitive paths)")
     u.add_argument("--session", default=os.environ.get("CLAUDE_CODE_SESSION_ID"),
                    help="session to digest (default: CLAUDE_CODE_SESSION_ID, i.e. this one)")
     u.add_argument("--max-units", type=_positive_int, default=10, metavar="N")
@@ -1015,8 +1020,8 @@ def _add_task_flags(p: argparse.ArgumentParser) -> None:
                    help="codex only, this run only: let the sandbox use the network, including local "
                         "test sockets (workspace-write has it off). Refused with --sensitive")
     p.add_argument("--open", dest="open_data", action="store_true",
-                   help="declare the task's data public: overrides the content safety net (a keyword guess), "
-                        "never --sensitive, --private or a sensitive.toml path; recorded in the plan")
+                   help="declare the task public and override a credential match. Recorded in the plan. "
+                        "Cannot override --sensitive, --private or a sensitive.toml path")
     p.add_argument("--no-acceptance", action="store_true", help="veto: no clear acceptance check")
     p.add_argument("--context", choices=CONTEXT_LEVELS, default="brief",
                    help="what a delegate gets beyond the task text: brief (nothing, default), digest "

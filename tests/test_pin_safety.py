@@ -33,7 +33,7 @@ def test_configured_path_beats_a_pin_even_when_the_regex_also_matches(capsys):
 
     # Act
     code = cli.main(["--host", "codex", "--no-quota", "--plan-only", "--pool", "claude",
-                     "Review /client/acme/.env"])
+                     "Review /client/acme/.env containing API_KEY=fake-example-1234"])
 
     # Assert
     err = capsys.readouterr().err
@@ -52,7 +52,7 @@ def test_gate_refuses_sensitive_pin_with_planning_error(pools):
 
 
 @pytest.mark.parametrize("task,quota,marker,warning", [
-    ("Implement a parser without customer data", {}, "pin-over-private-cue", "private"),
+    ("Implement a parser for sk-fake-example-key-1234", {}, "pin-over-private-cue", "private"),
     ("Implement a parser", {"codex": "critical"}, "pin-at-critical", "critical"),
     ("Implement a parser", {"arm:codex": "critical"}, "pin-at-critical", "critical"),
 ])
@@ -90,11 +90,15 @@ def test_host_and_local_pins_are_unchanged(pin, capsys):
     assert (decision["chosen"], decision["why"]) == (pin, "veto:user-pin")
 
 
-def test_open_suppresses_cue_and_inferred_context_does_not_refuse_pin(capsys):
+@pytest.mark.parametrize("flags,task", [
+    ([], "Implement a parser without customer data"),
+    (["--open"], "As discussed in this chat, use sk-fake-example-key-1234"),
+])
+def test_remote_pin_is_quiet_for_topics_and_overridden_credentials(flags, task, capsys):
     # Arrange
-    flags = ["--host", "claude", "--pool", "codex", "--open", "--no-quota", "--plan-only"]
+    args = ["--host", "claude", "--pool", "codex", "--no-quota", "--plan-only"]
     # Act
-    code = cli.main([*flags, "As discussed in this chat, use no customer data"])
+    code = cli.main([*args, *flags, task])
     # Assert
     assert code == 0 and not capsys.readouterr().err
     [decision] = Stats().decisions()

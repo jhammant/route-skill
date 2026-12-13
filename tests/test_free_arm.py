@@ -95,7 +95,7 @@ def test_private_data_never_routes_to_free(pools, proxy_up):
 
 def test_private_data_veto_short_circuits_regardless_of_quota(pools, proxy_up):
     """A veto is not a score: quota and complexity are never consulted."""
-    result = gate("rotate the api keys in our .env", "batch:extract", pools,
+    result = gate("rotate API_KEY=fake-example-1234", "batch:extract", pools,
                   quota=CRITICAL_QUOTA)
     assert result.veto is not None and result.veto.name == "private-data"
     assert "free" not in result.eligible

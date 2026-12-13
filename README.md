@@ -256,9 +256,12 @@ healthy cells alone. A second run with no damage makes no backup.
 
 ## Balance surplus quota and pressure
 
-Among eligible arms, the router adds a bonus to each Thompson draw based on the
-quota projected to remain unused at the end of its seven-day window, provided
-reset is at least two days away:
+Route, swarm and ultra use quotamax's `advice.parallelism` per pool, capped by
+each arm's `parallel_limit`. Critical pools have zero automatic capacity.
+`pace` breaks ties between equally ranked models with the same routing
+evidence. It favours `spend` and `burn` pools furthest behind target and puts
+`hold` last, using the tighter account or model window. Missing advice falls
+back to the headroom table and missing pace to the weekly projection below.
 
 ```text
 elapsed = 1 - resetsInMinutes / 10080
@@ -291,10 +294,10 @@ in `~/.config/route/config.toml` (`ROUTE_CONFIG_DIR` overrides this directory):
 k = 0.10
 ```
 
-Both adjustments use the same quotamax snapshots as quota gating. Missing,
-invalid or expired windows give no projection; constrained headroom still
-supplies its minimum pressure. Surplus needs at least two days remaining;
-pressure applies until reset. `--no-quota` disables both. Vetoes, critical
+Missing, invalid or expired windows give no projection. In this fallback,
+constrained headroom still supplies its minimum pressure. Projected surplus
+needs at least two days remaining and pressure applies until reset.
+`--no-quota` disables pacing. Vetoes, critical
 quota gates, the paid backstop rule and sensitive-local preference apply first.
 Pressure never removes an arm. Plans expose signed `quota_adjustment` values
 and append `+surplus:<arm>` or `-pressure:<arm>` to `why` for the chosen arm.
@@ -422,11 +425,13 @@ ultra: claude-work-fable hit its Fable limit (resets Nov 23 15:00); planning on 
   records, for when you buy credit before the reset (claude-swarm's are its
   own: delete that file to lift one early). A cap with no readable reset is
   kept for an hour.
-- Only the CLI's own message counts as a cap. The limit phrase has to open one
-  of the last lines of the output and end its sentence there, or go straight
-  on to the reset; a quota error code (`usage_limit_reached`, `429 Too Many
-  Requests`) counts only inside the CLI's own `error:` line. A CLI that exited
-  0 is capped only when the cap is the first thing it printed. A worker's
+- On a failed exit, route scans the whole log and checks the last 12 nonblank
+  lines. A large diagnostic counts as one line regardless of its byte size.
+  Earlier mentions are ignored because the CLI continued working. On exit 0,
+  the refusal must be the first substantive message in a short response.
+  The limit phrase must open a message and end its sentence or lead straight
+  to a reset. A quota error code (`usage_limit_reached`, `429 Too Many
+  Requests`) counts only inside the CLI's own error message. A worker's
   summary ("Rate limit reached: the client now backs off"), a project's test
   output or a diff that mentions a limit is not a cap. If one is ever read
   wrongly, `route caps --clear [ARM]` lifts it.
@@ -536,13 +541,12 @@ Session parts never affect the exit code.
 ### Spending the second account first
 
 Among equally ranked arms, ultra now prefers the account whose weekly quota
-would otherwise expire unused. It uses the same projected-surplus signal as
+would otherwise expire unused. It uses the same weekly pace signal as
 `route` (see [Balance surplus quota and pressure](#balance-surplus-quota-and-pressure),
 including `[surplus] k`), and an account running ahead of its pace goes last.
-Rank still wins: a Fable arm beats any Opus- or Codex-class arm whatever their
-quota, an arm with `ok` headroom still goes before one with `low`, and
-`critical` headroom still removes an arm. With no weekly data the order is
-unchanged.
+A higher rank always wins. A live `burn` signal can put a `low` pool first
+just before reset. Without pace advice, `ok` still goes before `low`.
+`critical` headroom always removes an arm from ultra.
 
 The rank comes from the model's name (Fable 3; Opus and Codex 2; Sonnet and
 Kimi 1) unless the arm sets `rank` (0 to 3) in `pools.toml`. Set it when a model
@@ -658,7 +662,7 @@ in leaves 60% spare.
 | standard | 5 | 1 | 1 | 12 | 15% spare or more, or no weekly data |
 | lean | 3 | 1 | 0 | 8 | under 15% spare, or headroom `low` or `constrained` |
 
-Unlike the router's surplus bonus, it keeps spending in the last two days of
+Unlike the router's fallback projection, it keeps spending in the last two days of
 the week: quota about to expire unused is exactly what a team should spend.
 `--thorough` forces full and `--lean` forces lean; `--team-size N` and
 `--rounds N` (0 skips the critic) override those numbers. Claims past the cap

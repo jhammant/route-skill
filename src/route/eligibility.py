@@ -30,7 +30,7 @@ from dataclasses import dataclass, field, replace
 
 from .pools import DEEPSEEK_SKILL, Pool
 from .shapes import FALLBACK_SHAPE
-from .surplus import parse_weekly
+from .surplus import parse_pace, parse_weekly
 
 #: The pool every veto short-circuits to.
 VETO_TARGET = "claude"
@@ -260,12 +260,39 @@ def parse_quota(payload: dict | list) -> dict[str, str]:
     data = payload.get("pools", payload) if isinstance(payload, dict) else {}
     out: dict[str, str] = {}
     for pool, value in data.items():
-        if pool == "backstop":
-            continue  # a structured block, not a headroom string — see deepseek_headroom
+        if pool in ("backstop", "pace", "advice"):
+            continue  # structured metadata, never a pool's headroom
         if isinstance(value, dict):
             value = value.get("headroom", value.get("status", "ok"))
         out[str(pool)] = str(value).lower()
     return out
+
+
+def parse_parallelism(*payloads) -> dict[str, int]:
+    """Keep advice with the account or provider that actually supplied it."""
+    limits = {}
+
+    def add(key, row):
+        if not isinstance(row, dict) or row.get("ok") is False:
+            return
+        advice = row.get("advice")
+        value = advice.get("parallelism") if isinstance(advice, dict) else None
+        if isinstance(key, str) and key and type(value) is int and value > 0:
+            limits[key] = value
+
+    for payload in payloads:
+        if isinstance(payload, list):
+            for provider in payload:
+                if isinstance(provider, dict) and provider.get("ok"):
+                    add(provider.get("id"), provider)
+        elif isinstance(payload, dict):
+            if payload.get("ok"):
+                add(payload.get("account") or "claude", payload)
+            pools = payload.get("pools", payload)
+            if isinstance(pools, dict):
+                for key, row in pools.items():
+                    add(key, row)
+    return limits
 
 
 def quotamax_available(cmd: tuple[str, ...] = ("quotamax", "agent", "--json")) -> bool:
@@ -274,15 +301,18 @@ def quotamax_available(cmd: tuple[str, ...] = ("quotamax", "agent", "--json")) -
 
 
 class QuotaSnapshot(dict):
-    """Headroom mapping, with weekly windows retained from the same probes.
+    """Headroom mapping, with capacity and weekly pace retained from the same probes.
 
     ``caps`` are the usage caps models have reported and that have not reset
     (see ``caps``); their keys are already ``critical`` in the mapping.
     """
 
-    def __init__(self, headroom: dict[str, str], weekly: dict[str, dict]):
+    def __init__(self, headroom: dict[str, str], weekly: dict[str, dict], *,
+                 parallelism: dict[str, int] | None = None, pace: dict[str, dict] | None = None):
         super().__init__(headroom)
         self.weekly = weekly
+        self.parallelism = parallelism or {}
+        self.pace = pace or {}
         self.caps: list[dict] = []
 
 
@@ -340,7 +370,8 @@ def fetch_quota(cmd: tuple[str, ...] = ("quotamax", "agent", "--json"), timeout:
                  for key, value in parse_quota(payload).items()}
         if "deepseek" not in quota:
             quota["deepseek"] = deepseek_headroom(payloads[0], timeout=min(timeout, 2.0))
-        snapshot = QuotaSnapshot(quota, parse_weekly(*payloads))
+        snapshot = QuotaSnapshot(quota, parse_weekly(*payloads),
+                                 parallelism=parse_parallelism(*payloads), pace=parse_pace(payloads[0]))
         # quotamax reads percentages; a model that has said "you've hit your limit" is spent
         # whatever the percentage says (or when quotamax reports no window for it at all).
         from .caps import apply_caps

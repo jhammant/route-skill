@@ -1,9 +1,9 @@
 import os
 import subprocess
 from pathlib import Path
-from types import SimpleNamespace as NS
 from unittest.mock import MagicMock, Mock, patch
 from route import ultra as u
+from route.pools import Pool
 from route.ultra_plan import Plan, Unit
 
 
@@ -15,7 +15,7 @@ def test_initial_checks_use_safety():
     assignment = ns['Assignment'](
         unit=unit.to_dict(), text='task',
         plan=dict(decision_id='d', chosen='arm', shape='code', tier='hard', why='pinned'),
-        ctx=Mock(pools={'arm': NS(parallel_limit=1)}))
+        ctx=Mock(pools={'arm': Pool('arm', shapes=(), quota_provider='arm')}))
     directory = MagicMock(spec=Path)
     directory.name = 'repro'
     directory.exists.return_value = False
@@ -29,7 +29,7 @@ def test_initial_checks_use_safety():
         atomic_write=Mock(), Stats=Mock(), TaskMemory=Mock(), _settle=Mock(return_value=[]),
         dispatch_command=Mock(return_value=(['worker'], {'AWS_SECRET_ACCESS_KEY': 'SYNTHETIC'})),
         render_brief=Mock(return_value='brief'), _print_assignments=Mock(),
-        SwarmStatus=Mock(), quota_provider=Mock(return_value='arm'))
+        SwarmStatus=Mock())
 
     def swarm(manifest, **kwargs):
         kwargs['no_amail'] = True

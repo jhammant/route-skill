@@ -59,6 +59,24 @@ def test_rank_dominates_surplus(ultra_pools):
     assert surplus_adjustment("codex", ultra_pools, quota) == DEFAULT_K
 
 
+@pytest.mark.parametrize("held", ["claude-work", "claude-work:Fable"])
+def test_quotamax_pace_uses_the_tighter_window_and_only_breaks_rank_ties(ultra_pools, held):
+    # Arrange: no old weekly windows. A spend signal cannot cancel a hold.
+    quota = QuotaSnapshot(HEADROOM, {}, pace={
+        key: ({"posture": "hold", "deltaPts": 15} if key == held else {"posture": "burn", "deltaPts": -20})
+        for key in ("claude-work", "claude-work:Fable", "codex")})
+    peers = {**ultra_pools, "codex": replace(ultra_pools["codex"], rank=3)}
+
+    # Act
+    ranked = candidates(ultra_pools, quota)
+    tied = candidates(peers, quota)
+
+    # Assert
+    assert surplus_adjustment("claude-work-fable", ultra_pools, quota) < 0
+    assert ranked[0] == "claude-work-fable"
+    assert tied[:2] == ["codex", "claude-work-fable"]
+
+
 def test_low_headroom_sorts_after_ok_whatever_the_surplus(ultra_pools):
     """Low headroom is a live gate; projected surplus is only a tie-break below it."""
     quota = snapshot({"claude-work": {"percentUsed": 0, "resetsInMinutes": DAYS_LEFT},

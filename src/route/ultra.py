@@ -25,13 +25,15 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Callable
 
 from . import caps, cli
 from .digest import digest_preamble, write_digest
-from .eligibility import check_pin, gate_keys, is_remote
+from .eligibility import check_pin, gate_keys, is_remote, quota_provider
 from .pools import Pool, pool_family, pools_for_host
 from .sensitive import detect_sensitive
 from .storage import atomic_write, state_dir
+from .swarm import provider_slots
 from .swarm_dispatch import (has_result_commit, is_artefact, render_brief, run_swarm_manifest, signal_tree,
                              stage_argv, swarm_dir, ungraded_outcome, worker_state)
 from .swarm_status import utc_now
@@ -85,6 +87,8 @@ class Run:
         self.dir = ultra_dir(run_id)
         self.lock = threading.RLock()
         self._arm_slots: dict[str, threading.BoundedSemaphore] = {}
+        self.provider_slots: dict[str, threading.Semaphore] = {}
+        self.stopping = threading.Event()
         #: The run's live quota mapping (set by the run once it has one), so a cap can be
         #: marked from code that was not handed it.
         self.quota: dict | None = None
@@ -183,6 +187,13 @@ class Run:
                 self._arm_slots[arm] = threading.BoundedSemaphore(max(1, pool.parallel_limit))
             return self._arm_slots[arm]
 
+    @contextlib.contextmanager
+    def dispatch_slot(self, arm: str, pools: dict[str, Pool]):
+        """Respect both the arm's limit and the account shared by its siblings."""
+        slot = self.provider_slots.get(quota_provider(arm, pools))
+        with self.arm_slot(arm, pools[arm]), slot or contextlib.nullcontext():
+            yield
+
 
 def _resolve_base(repo: Path, base: str) -> str | None:
     if base.startswith("-"):
@@ -195,7 +206,7 @@ def _resolve_base(repo: Path, base: str) -> str | None:
 
 
 def _dispatch(run: Run, arm: str, pools: dict[str, Pool], host: str, prompt: str, cwd: Path,
-              log_name: str, timeout: float) -> tuple[int, str]:
+              log_name: str, timeout: float, on_cap: Callable[[caps.Cap], None] | None = None) -> tuple[int, str]:
     """Run one model on a prompt in a directory, logging to the run dir; (exit code, output)."""
     log = run.dir / "logs" / log_name
     template = dispatch_template(arm, pools, host=host)
@@ -207,9 +218,10 @@ def _dispatch(run: Run, arm: str, pools: dict[str, Pool], host: str, prompt: str
 
     # cli._dispatch keeps its subprocess, environment and log local to this call;
     # it has no shared lease/counter and does not enforce Pool.parallel_limit itself.
-    with run.arm_slot(arm, pools[arm]):
+    with run.dispatch_slot(arm, pools):
         try:
-            rc = cli._dispatch(template, prompt, target=arm, cwd=cwd, log=log, timeout=timeout, on_start=started)
+            rc = cli._dispatch(template, prompt, target=arm, cwd=cwd, log=log, timeout=timeout,
+                               on_start=started, on_cap=on_cap)
         finally:
             for pid in pid_box:
                 run.untrack(pid)
@@ -248,6 +260,7 @@ def note_standing_caps(run: Run, pools: dict[str, Pool], quota: dict) -> None:
     a run that silently planned on its second choice would look like a bug.
     """
     run.quota = quota
+    run.provider_slots = provider_slots(quota)
     standing = []
     for row in getattr(quota, "caps", None) or []:
         arms = caps.exhausted_arms(row["keys"], pools)
@@ -304,12 +317,12 @@ def _dispatch_role(run: Run, role: str, doing: str, arm: str, pools: dict[str, P
     tried: set[str] = set()
     while True:
         tried.add(arm)
-        rc, text = _dispatch(run, arm, pools, host, prompt, cwd, log_name, timeout)
-        cap = caps.detect_cap(text, rc)
-        if cap is None:
+        detected: list[caps.Cap] = []
+        rc, text = _dispatch(run, arm, pools, host, prompt, cwd, log_name, timeout, detected.append)
+        if not detected:
             return arm, rc, text
         _set_aside(run.dir / "logs" / log_name, arm)
-        event = run.cap_hit(role, doing, arm, cap, pools, quota)
+        event = run.cap_hit(role, doing, arm, detected[0], pools, quota)
         following = again()
         if following in tried:
             following = None

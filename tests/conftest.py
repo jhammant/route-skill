@@ -6,6 +6,8 @@ dir, so nothing here ever touches the developer's real counts or config.
 
 from __future__ import annotations
 
+import os
+
 import pytest
 
 from route.pools import load_pools
@@ -44,6 +46,14 @@ def isolated_env(tmp_path, monkeypatch):
     (home / ".claude/settings.json").write_text('{"model":"opus"}')
     (home / ".kimi-code").mkdir()
     (home / ".kimi-code/config.toml").write_text('default_model = "kimi-k2"')
+    # Even a subprocess without an explicit quota fixture must stay offline.
+    binary_dir = home / "bin"
+    binary_dir.mkdir()
+    probe = binary_dir / "quotamax"
+    probe.write_text("#!/bin/sh\nexit 1\n")
+    probe.chmod(0o700)
+    monkeypatch.setenv("PATH", str(binary_dir), prepend=os.pathsep)
+    monkeypatch.setattr("route.eligibility.DEEPSEEK_SKILL", str(binary_dir / "deepseek"))
     # Usage caps are read from claude-swarm's own record too; never the developer's real one.
     monkeypatch.setenv("CLAUDE_SWARM_STATE", str(tmp_path / "claude-swarm-state"))
     monkeypatch.setenv("CLAUDE_SWARM_CONFIG", str(tmp_path / "claude-swarm-config" / "accounts.json"))

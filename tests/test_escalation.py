@@ -1,12 +1,13 @@
 """Real CLI dispatch against local stand-ins, never provider commands."""
 
 import json
+import shlex
 import sys
 from dataclasses import replace
 
 import pytest
 
-from route import cli
+from route import caps, cli
 from route.memory import TaskMemory
 from route.pools import load_pools
 from route.router import Router
@@ -133,17 +134,39 @@ def test_infrastructure_errors_have_no_quality_evidence(monkeypatch, delegates, 
     assert TaskMemory().neighbours(TASK, SHAPE, ["kimi"]) == []
 
 
-def test_quota_refusal_is_neutral_even_with_nonzero_exit(delegates):
-    # Arrange
-    command = f'''"{sys.executable}" -c "print('Rate limit reached for gpt-6-astra. Please try again in 20s.'); exit(1)"'''
+@pytest.mark.parametrize("logged,tracked", [(False, False), (True, False), (False, True), (True, True)])
+@pytest.mark.parametrize("exit_code,diagnostics", [(0, False), (1, False), (1, True)])
+def test_quota_refusal_is_neutral_on_every_dispatch_path(
+        delegates, tmp_path, monkeypatch, capsys, logged, tracked, exit_code, diagnostics):
+    # Arrange a refusal followed by more than 64 KiB on the same channel, still
+    # within the detector's last 12 nonblank lines.
+    message = "Rate limit reached for gpt-6-astra. Please try again in 20s."
+    script = ("import sys\n"
+              f"if {exit_code}: print('x' * 100000, flush=True)\n"
+              f"print({message!r}, file=sys.stderr)\n"
+              f"if {diagnostics}: print('diagnostic ' + 'x' * 100000 + '\\n' * 500, file=sys.stderr)\n"
+              f"sys.exit({exit_code})")
+    command = shlex.join([sys.executable, "-c", script])
     delegates["codex"] = replace(delegates["codex"], dispatch=command)
+    dispatch = cli._dispatch
+    pids = []
+    log = tmp_path / "dispatch.log" if logged else None
+    monkeypatch.setattr(cli, "_dispatch", lambda *args, **kwargs: dispatch(
+        *args, **kwargs, log=log, on_start=pids.append if tracked else None))
 
     # Act
-    cli.main_auto([*FLAGS, "--pool", "codex", TASK])
+    rc = cli.main_auto([*FLAGS, "--pool", "codex", TASK])
 
     # Assert
-    assert Stats().decisions()[0]["status"] == "capped"
+    assert rc == 75 and len(pids) == int(tracked)
+    [decision] = Stats().decisions()
+    assert decision["status"] == "capped" and decision["outcome_events"] == ["capped"]
+    assert decision["exit_code"] == 75 and decision["trial_weight"] == 0 and decision["final_score"] is None
+    [record] = caps.active_caps()
+    assert record["arm"] == "codex" and record["source"] == "dispatch"
+    assert message in (log.read_text() if logged else capsys.readouterr().err)
     assert Router().observed_counts(SHAPE, TIER) == {}
+    assert TaskMemory().neighbours(TASK, SHAPE, ["codex"]) == []
 
 
 def test_abandoned_during_dispatch_automatically_retries_original_brief(monkeypatch, delegates):

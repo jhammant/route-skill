@@ -20,16 +20,19 @@ import os
 import re
 import threading
 import time
+from collections import deque
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import TextIO
 from zoneinfo import ZoneInfo
 
 from .eligibility import ARM_KEY, VETO_TARGET, WORK_ACCOUNT, gate_keys, in_claude_work_session, quota_provider
 from .pools import Pool
-from .storage import atomic_write, state_dir
+from .storage import atomic_write, state_dir, state_lock
 
-#: Only the end of the output is read: a CLI stopped by a cap says so last.
+#: Only the last nonblank lines can establish a refusal on a failed exit.
 TAIL_LINES = 12
 #: An output this short may be a cap even when the CLI exited 0, if the cap is the
 #: first thing it says; a longer one that exited 0 is a model that finished its work.
@@ -124,6 +127,35 @@ _WINDOWS = {"5-hour": "5-hour", "five-hour": "5-hour", "hourly": "hourly", "week
 _NOISE = frozenset({"claude", "ai", "chatgpt", "codex", "openai", "plan", "current", "extra", "account", "model"})
 
 
+def detect_cap_streams(streams: Iterable[TextIO], rc: int) -> Cap | None:
+    """Scan entire logs in buffered reads. A single diagnostic can span many chunks.
+
+    Match the captured path's stdout-then-stderr order. Failed exits use a
+    rolling window of complete nonblank lines, never a fixed byte suffix.
+    For success, keep only enough text to enforce the short-answer guard.
+    """
+    if rc == 0:
+        output = ""
+        for stream in streams:
+            stream.seek(0)
+            if output:
+                output += "\n"
+            while chunk := stream.read(64 * 1024):
+                output = (output + chunk).lstrip()
+                if len(output.rstrip()) > SHORT_OUTPUT:
+                    return None
+                # Track trailing whitespace in case it becomes internal to the answer.
+                output = output[:SHORT_OUTPUT + 1]
+        return detect_cap(output, rc)
+
+    tail = deque(maxlen=TAIL_LINES)
+    for stream in streams:
+        stream.seek(0)
+        for line in stream:
+            tail.extend(part for part in line.splitlines() if part.strip())
+    return _match_tail(tail, now=None)
+
+
 def detect_cap(text: str | None, rc: int | None = None, *, now: float | None = None) -> Cap | None:
     """The usage cap a role's output ends on, or None.
 
@@ -147,7 +179,11 @@ def detect_cap(text: str | None, rc: int | None = None, *, now: float | None = N
             return None
         # Its own noise, then the first thing it said; whatever follows that is not read.
         lines = lines[:1 + next((index for index, line in enumerate(lines) if not _furniture(line)), len(lines))]
-    for line in reversed(lines[-TAIL_LINES:]):
+    return _match_tail(lines[-TAIL_LINES:], now)
+
+
+def _match_tail(lines: list[str] | deque[str], now: float | None) -> Cap | None:
+    for line in reversed(lines):
         for candidate, failed in _messages(line):
             cap = _match(candidate, now, failed)
             if cap is not None:
@@ -360,7 +396,7 @@ def caps_path() -> Path:
     return state_dir() / "model-caps.json"
 
 
-def _own_caps(now: float) -> list[dict]:
+def _stored_caps() -> list[dict]:
     try:
         rows = json.loads(caps_path().read_text(encoding="utf-8")).get("caps", [])
     except (OSError, ValueError, AttributeError):
@@ -368,8 +404,14 @@ def _own_caps(now: float) -> list[dict]:
     if not isinstance(rows, list):
         return []
     return [row for row in rows if isinstance(row, dict) and isinstance(row.get("until"), (int, float))
-            and row["until"] > now and isinstance(row.get("keys"), list)
+            and isinstance(row.get("keys"), list)
             and all(isinstance(key, str) for key in row["keys"])]
+
+
+def _write_caps(rows: list[dict], now: float) -> None:
+    """Every replacement under the state lock drops windows that have reset."""
+    live = [row for row in rows if row["until"] > now]
+    atomic_write(caps_path(), json.dumps({"caps": live}, indent=2) + "\n")
 
 
 def _portable(key: str) -> bool:
@@ -396,12 +438,12 @@ def record_cap(arm: str, pools: dict[str, Pool], cap: Cap, *, source: str = "", 
     row = {"arm": arm, "keys": keys, "model": cap.model, "window": cap.window, "resets": cap.resets,
            "resets_at": cap.resets_at, "until": until, "message": cap.message, "source": source, "at": now}
     kept = {**row, "keys": [key for key in keys if _portable(key)]}
-    with _LOCK:
-        rows = [old for old in _own_caps(now) if old.get("arm") != arm] + [kept]
-        try:
-            atomic_write(caps_path(), json.dumps({"caps": rows}, indent=2) + "\n")
-        except OSError:
-            pass
+    try:
+        with state_lock(state_dir()), _LOCK:
+            rows = [old for old in _stored_caps() if old.get("arm") != arm] + [kept]
+            _write_caps(rows, now)
+    except OSError:
+        pass  # Best effort even when the sidecar itself cannot be opened.
     return row
 
 
@@ -411,11 +453,13 @@ def clear_caps(target: str | None = None) -> list[dict]:
     For when the detector was wrong or credit was bought before the reset.
     claude-swarm's records are its own and are not touched.
     """
-    with _LOCK:
-        rows = _own_caps(_clock())
-        gone = [row for row in rows if target is None or row.get("arm") == target or target in row["keys"]]
-        if gone:
-            atomic_write(caps_path(), json.dumps({"caps": [row for row in rows if row not in gone]}, indent=2) + "\n")
+    with state_lock(state_dir()), _LOCK:
+        now = _clock()
+        rows = _stored_caps()
+        gone = [row for row in rows if row["until"] > now
+                and (target is None or row.get("arm") == target or target in row["keys"])]
+        if gone or any(row["until"] <= now for row in rows):
+            _write_caps([row for row in rows if row not in gone], now)
     return gone
 
 
@@ -465,7 +509,7 @@ def swarm_caps(now: float | None = None) -> list[dict]:
 def active_caps(now: float | None = None) -> list[dict]:
     """Every cap that has not reset: route's own records, then claude-swarm's."""
     now = _clock() if now is None else now
-    return _own_caps(now) + swarm_caps(now)
+    return [row for row in _stored_caps() if row["until"] > now] + swarm_caps(now)
 
 
 def standing_cap(arm: str, pools: dict[str, Pool], *, source: str = "", now: float | None = None) -> dict | None:

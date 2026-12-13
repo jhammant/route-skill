@@ -10,7 +10,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from route import ultra
+from route import ultra, ultra_research
+from route.eligibility import QuotaSnapshot
 from route.pools import Model, Pool
 from route.ultra_plan import Plan, Unit
 from route.ultra_review import Finding
@@ -240,13 +241,14 @@ def test_concurrent_unit_updates_persist_every_unit(monkeypatch, tmp_path):
     assert all(row["state"] == "fixed" for row in progress["units"].values())
 
 
-@pytest.mark.parametrize("parallel_limit", [1, 2])
-def test_dispatch_caps_each_arm_across_review_and_fix_roles(monkeypatch, tmp_path, parallel_limit):
+@pytest.mark.parametrize("pool_limit,advice,parallel_limit", [(1, {}, 1), (2, {}, 2), (4, {"account": 2}, 2)])
+def test_dispatch_caps_each_arm_across_review_and_fix_roles(monkeypatch, tmp_path, pool_limit, advice, parallel_limit):
     # Arrange: both roles use the same arm; a different arm can still run alongside it.
     run = ultra.Run("dispatch-slots", "goal", tmp_path, "HEAD", "claude")
     (run.dir / "logs").mkdir(parents=True)
-    pools = {arm: Pool(name=arm, shapes=(), dispatch="fake {task}", parallel_limit=limit)
-             for arm, limit in (("shared", parallel_limit), ("other", 1))}
+    pools = {arm: Pool(name=arm, shapes=(), dispatch="fake {task}", parallel_limit=limit, quota_provider=provider)
+             for arm, limit, provider in (("shared", pool_limit, "account"), ("other", 1, "other"))}
+    ultra.note_standing_caps(run, pools, QuotaSnapshot({}, {}, parallelism=advice))
     lock = threading.Lock()
     active, peak = Counter(), Counter()
     shared_started, other_started = threading.Event(), threading.Event()
@@ -291,6 +293,24 @@ def test_dispatch_caps_each_arm_across_review_and_fix_roles(monkeypatch, tmp_pat
     assert results == [(0, "done")] * 8
     assert run.progress["pids"] == []
     assert json.loads((run.dir / "progress.json").read_text())["pids"] == []
+
+
+def test_research_rechecks_cancellation_after_waiting_for_a_shared_slot(monkeypatch, tmp_path):
+    # Arrange
+    run = ultra.Run("shared-slot", "goal", tmp_path, "HEAD", "claude")
+    pools = {arm: Pool(name=arm, shapes=(), quota_provider="account") for arm in ("opus", "fable")}
+    ultra.note_standing_caps(run, pools, QuotaSnapshot({}, {}, parallelism={"account": 1}))
+    monkeypatch.setattr(ultra_research, "_dispatch_raw", lambda *args: pytest.fail("cancelled job ran"))
+
+    # Act
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with run.dispatch_slot("opus", pools):
+            queued = executor.submit(ultra_research.dispatch, run, "fable", pools, "claude",
+                                     "prompt", tmp_path, "test.log", 10, None)
+            run.stopping.set()
+
+    # Assert
+    assert queued.result() == (130, "")
 
 
 def test_dispatch_releases_arm_slot_and_pid_after_exception(monkeypatch, tmp_path):

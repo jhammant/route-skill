@@ -36,8 +36,8 @@ from .roster import role_for
 from .sensitive import detect_sensitive
 from .storage import atomic_write, state_dir
 from .swarm import provider_slots
-from .swarm_dispatch import (has_result_commit, is_artefact, render_brief, run_swarm_manifest, signal_tree,
-                             stage_argv, swarm_dir, ungraded_outcome, worker_state)
+from .swarm_dispatch import (has_result_commit, is_artefact, render_brief, resolve_base_ref, run_swarm_manifest,
+                             signal_tree, stage_argv, swarm_dir, ungraded_outcome, worker_state)
 from .swarm_status import utc_now
 from .ultra_plan import Plan, PlanError, lint_plan, merge_overlaps, parse_plan, planner_prompt, to_manifest
 from .ultra_review import (Finding, confirm, fix_prompt, merge_prompt, needs_review, parse_review, resolved,
@@ -418,9 +418,12 @@ def _record_scope(run: Run, unit: dict, row: dict, base_sha: str) -> list[str]:
     with run.lock:
         state = run.progress["units"].get(unit["id"], {})
         reviews = [*state.get("prior_reviews", []), state.get("review") or {}]
-    strayed = out_of_scope(_changed_paths(Path(row["worktree"]), base_sha), unit.get("touches", []),
+    worktree = Path(row["worktree"])
+    strayed = out_of_scope(_changed_paths(worktree, base_sha), unit.get("touches", []),
                            [path for review in reviews for path in review.get("carried_tests", [])])
-    run.unit(unit["id"], out_of_scope=strayed)
+    head = _git(worktree, "rev-parse", "--verify", "HEAD")
+    run.unit(unit["id"], out_of_scope=strayed,
+             result_sha=head.stdout.strip() if head.returncode == 0 and getattr(head, "stdout", None) else None)
     return strayed
 
 
@@ -870,6 +873,9 @@ def _integrate(run: Run, plan: Plan, rows: dict[str, dict], sound: set[str], rep
     with run.lock:
         result["unmerged"] = [unit.id for unit in plan.units if unit.id not in result["merged"]
                               and unit.id not in unchanged]
+        head = _git(path, "rev-parse", "--verify", "HEAD")
+        if head.returncode == 0 and getattr(head, "stdout", None):
+            result["result_sha"] = head.stdout.strip()
     if result.get("error"):
         run.save()
         return result
@@ -898,7 +904,10 @@ def _integrate(run: Run, plan: Plan, rows: dict[str, dict], sound: set[str], rep
                 else:
                     check = run_checked(plan.goal_check, path, timeout=CHECK_TIMEOUT)
     with run.lock:
-        result.update(goal_check_passed=check.rc == 0, goal_check_rc=check.rc, goal_check_output=check.output[-4000:])
+        head = _git(path, "rev-parse", "--verify", "HEAD")
+        result.update(goal_check_passed=check.rc == 0, goal_check_rc=check.rc, goal_check_output=check.output[-4000:],
+                      result_sha=(head.stdout.strip() if head.returncode == 0 and getattr(head, "stdout", None)
+                                  else result.get("result_sha")))
         run.save()
     return result
 
@@ -1044,12 +1053,14 @@ def _summary(run: Run, goal: str, plan: Plan | None, arms: dict[str, str], integ
         confirmed = {(f["title"], f["repro"]) for item in reviews for f in item.get("confirmed", [])}
         advisory = {(f["title"], f["repro"]) for item in reviews for f in item.get("advisory", [])}
         units.append({
-            "id": unit_id, "arm": state.get("arm"), "tier": state.get("tier"), "state": state["state"],
+            "id": unit_id, "decision_id": state.get("decision_id"),
+            "arm": state.get("arm"), "tier": state.get("tier"), "state": state["state"],
             "reviewer": review.get("reviewer"), "independence": review.get("independence"),
             "confirmed_findings": len(confirmed),
             "advisory_findings": len(advisory - confirmed),
             "fix_passes": state.get("fix_passes", 0), "reason": state.get("reason"),
-            "branch": state.get("branch"), "settled": state.get("settled"),
+            "branch": state.get("branch"), "result_sha": state.get("result_sha"),
+            "settled": state.get("settled"),
             "out_of_scope": list(state.get("out_of_scope") or []),
             "rebuilt_after_cap": state.get("rebuilt_after_cap"),
         })
@@ -1060,6 +1071,7 @@ def _summary(run: Run, goal: str, plan: Plan | None, arms: dict[str, str], integ
                            for label in sorted(set(before) | set(after))}
     return {
         "run_id": run.id, "goal": goal, "repo": run.progress["repo"], "base": run.progress["base"],
+        "base_ref": run.progress.get("base_ref"),
         "base_sha": run.progress["base_sha"], "state": run.progress["state"], "exit_code": exit_code,
         "planner": run.progress.get("planner"), "context": run.progress.get("context"),
         "plan": plan.to_dict() if plan else None, "plan_problems": run.progress.get("plan_problems", []),
@@ -1213,6 +1225,7 @@ def run_ultra(goal: str, *, repo: str | Path = ".", base: str = "HEAD", context:
         return 2
     with run.lock:
         run.progress["base_sha"] = base_sha
+        run.progress["base_ref"] = resolve_base_ref(repo_path, base)
         run.save()
     print(f"ultra: run {run.id} at {run.dir}", flush=True)
     try:
@@ -1299,6 +1312,7 @@ def _execute(run: Run, goal: str, repo: Path, base: str, base_sha: str, context:
         return _give_up(run, "no usable model has quota for any unit", json_out, usage_before, plan)
 
     manifest = to_manifest(plan, repo=repo, base=base_sha, swarm_id=run.id, arms=arms)
+    manifest["base_ref"] = run.progress.get("base_ref")
     if plan.safety:
         pools = _safe_pools(pools, host)
     if context_note:

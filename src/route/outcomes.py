@@ -21,12 +21,15 @@ OUTCOME_EVENTS = {
     "tests-passed": ("completed", "verified", "tests-passed"),
     "review-clean": ("completed", "verified", "review-clean"),
     "merged": ("completed", "verified", "accepted", "merged"),
+    "kept": ("completed", "accepted", "kept"),
+    "kept-edited": ("completed", "accepted", "kept-edited"),
     "failed": ("failed",),
     "abandoned": ("failed", "abandoned"),
     "infrastructure": ("infrastructure",),
     "capped": ("capped",),
 }
 HOST_WEIGHT = 0.5
+EDITED_WEIGHT = 0.25
 
 
 def validate_score(score: float) -> float:
@@ -65,18 +68,20 @@ def _grade(decision: dict, outcome: str, score: float | None, share: float) -> t
     if outcome in ("infrastructure", "capped"):
         return None, 0.0, outcome
     if (status == "graded" or outcome == "completed"
-            or (outcome == "accepted" and status in ("verified", "failed"))):
+            or (outcome in ("accepted", "kept", "kept-edited") and status in ("verified", "failed"))):
         return previous, decision.get("trial_weight", 0.0), status
     if outcome in ("failed", "abandoned"):
         return 0.0, share, "failed"
-    if outcome == "accepted":
+    if outcome == "kept-edited":
+        return 1.0, share * EDITED_WEIGHT, "accepted"
+    if outcome in ("accepted", "kept"):
         return 1.0, share * HOST_WEIGHT, "accepted"
     return 1.0, share, "verified"
 
 
 def settle(router: Router, stats: Stats, decision_id: str, outcome: str, *,
            score: float | None = None, share: float = 1.0, within_swarm: str | None = None,
-           automatic: bool = False, **fields) -> dict:
+           automatic: bool = False, taste_scan: bool = False, **fields) -> dict:
     """Read the last grade and publish its replacement under the same lock."""
     with settlement_update(stats.decisions_path.parent):
         row = stats.decision(decision_id)
@@ -87,6 +92,8 @@ def settle(router: Router, stats: Stats, decision_id: str, outcome: str, *,
                 raise ValueError(f"decision {decision_id} had no quality observation")
             # Ultra stores a share before review without creating a trial.
             share = row.get("trial_weight") or row.get("swarm_share") or share
+        if taste_scan and outcome == "abandoned":
+            share *= HOST_WEIGHT
         shape, tier, arm = row["shape"], row["tier"], row["chosen"]
         already = set(row.get("outcome_events", []))
         if automatic and row.get("status") not in ("pending", "expired"):

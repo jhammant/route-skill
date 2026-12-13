@@ -56,7 +56,7 @@ from .digest import CONTEXT_LEVELS, DEFAULT_MAX_CHARS, find_transcript, build_di
 from .eligibility import fetch_usage, probably_private, quota_keys, quota_provider, quotamax_available
 from .sensitive import detect_sensitive
 from .shapes import SHAPES, ShapeClassification, classify_with_confidence
-from . import best, caps, jevclass, roster
+from . import best, caps, jevclass, roster, taste
 from .ship import RunResult, ShipAbort, build_pr_body, ship
 from .stats import report_quota, Decision, Stats, report_cells, report_throughput
 from .storage import JsonStorage, state_dir, state_lock
@@ -961,6 +961,14 @@ def _parser(prog: str) -> argparse.ArgumentParser:
     _add_safety_flags(b)
     b.set_defaults(func=cmd_best)
 
+    taste_parser = sub.add_parser("taste", help="learn from whether dispatched work was kept")
+    taste_sub = taste_parser.add_subparsers(dest="taste_command", required=True)
+    taste_scan = taste_sub.add_parser("scan", help="inspect ultra and swarm branches without changing the repos")
+    taste_scan.add_argument("--since", default="30d", metavar="Nd", help="scan runs from the last N days (default: 30d)")
+    taste_scan.add_argument("--dry-run", action="store_true", help="report verdicts without recording outcomes")
+    taste_scan.add_argument("--json", action="store_true")
+    taste_scan.set_defaults(func=lambda args: taste.command(args.since, args.dry_run, args.json))
+
     s = sub.add_parser("stats")
     s.add_argument("--arm")
     s.add_argument("--history", action="store_true", help="also show retired models and legacy counts")
@@ -1192,7 +1200,7 @@ def _ttl_arg(text: str) -> int:
 
 
 _SUBCOMMANDS = {"task", "stats", "outcome", "settle", "repair", "reseed", "federate", "benchmark", "ship",
-                "swarm", "swarm-log", "swarms", "digest", "ultra", "caps", "roster", "best"}
+                "swarm", "swarm-log", "swarms", "digest", "ultra", "caps", "roster", "best", "taste"}
 
 
 def _run(argv: list[str] | None, *, auto: bool) -> int:

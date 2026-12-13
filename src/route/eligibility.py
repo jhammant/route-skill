@@ -54,6 +54,12 @@ def in_claude_work_session() -> bool:
     return os.environ.get(CLAUDE_WORK_ACCOUNT) == "1"
 
 
+class PlanningError(ValueError):
+    def __init__(self, message: str, exit_code: int = 1):
+        super().__init__(message)
+        self.exit_code = exit_code
+
+
 class SensitiveRoutingError(Exception):
     """A sensitive task has no eligible arm.
 
@@ -123,7 +129,7 @@ def detect_veto(
 ) -> Veto | None:
     """Evaluate hard gates before anything else. First veto wins.
 
-    Explicit flags beat inferred cues; a user pool pin beats everything.
+    A pin that passed the gate's safety check beats inferred cues.
     ``skip_private`` suppresses the private-data safety net when the caller
     handles sensitivity itself (the sensitive dataClass), so later vetoes —
     e.g. orchestration — still surface. ``trust_open`` (the user's ``--open``)
@@ -506,6 +512,7 @@ class GateResult:
     data_class: str = DATA_OPEN
     removed_by_sensitivity: list[str] = field(default_factory=list)
     removed_by_cost: list[str] = field(default_factory=list)
+    pin_warnings: dict[str, str] = field(default_factory=dict)
 
 
 def apply_backstop(eligible: list[str], pools: dict[str, Pool]) -> list[str]:
@@ -513,6 +520,10 @@ def apply_backstop(eligible: list[str], pools: dict[str, Pool]) -> list[str]:
     if any(pools[arm].cost in ("included", "free", "local") for arm in eligible):
         return [arm for arm in eligible if pools[arm].cost != "paid"]
     return list(eligible)
+
+
+def is_remote(arm: str, pools: dict[str, Pool], host: str) -> bool:
+    return arm != host and pools[arm].remote
 
 
 def sensitive_veto(
@@ -525,9 +536,32 @@ def sensitive_veto(
     there) and local arms stay: they are the only arms where sensitive data
     is safe by construction, because it physically never leaves the machine.
     """
-    survivors = [a for a in eligible if a == host or not pools[a].remote]
+    survivors = [a for a in eligible if not is_remote(a, pools, host)]
     removed = [a for a in eligible if a not in survivors]
     return survivors, removed
+
+
+def check_pin(pin: str, pools: dict[str, Pool], *, host: str, private: bool = False,
+              sensitive: bool = False, needs_context: bool = False, private_cue: bool = False,
+              quota: dict[str, str] | None = None) -> dict[str, str]:
+    """Refuse unsafe remote pins. Return marker -> warning for permitted overrides."""
+    if pin not in pools:
+        raise PlanningError(f"unknown pinned pool: {pin}")
+    if not is_remote(pin, pools, host):
+        return {}
+    for active, flag in ((private, "--private"), (sensitive, "--sensitive"),
+                         (needs_context, "--needs-context")):
+        if active:
+            source = " (flag or sensitive.toml)" if flag == "--sensitive" else ""
+            raise PlanningError(
+                f"cannot pin remote pool '{pin}' with {flag}{source}. Pin the host ({host}) or a local pool, "
+                "or drop the flag if it was wrong.", 2)
+    warnings = {}
+    if private_cue:
+        warnings["pin-over-private-cue"] = f"pin to '{pin}' overrides a private content cue"
+    if quota and any(quota.get(key) == "critical" for key in gate_keys(pin, pools)):
+        warnings["pin-at-critical"] = f"pinned pool '{pin}' is at critical quota"
+    return warnings
 
 
 def gate(
@@ -539,6 +573,7 @@ def gate(
     pool_pin: str | None = None,
     private: bool = False,
     sensitive: bool = False,
+    private_cue: bool | None = None,
     no_acceptance: bool = False,
     needs_context: bool = False,
     cross_repo: bool = False,
@@ -555,8 +590,13 @@ def gate(
     """
     if host not in pools:
         raise ValueError(f"unknown host pool: {host}")
-    if pool_pin and pool_pin not in pools:
-        raise ValueError(f"unknown pinned pool: {pool_pin}")
+    warnings = {}
+    if pool_pin:
+        cue = probably_private(text) if private_cue is None else private_cue
+        warnings = check_pin(pool_pin, pools, host=host, private=private, sensitive=sensitive,
+                             needs_context=needs_context, quota=quota, private_cue=cue and not open_data)
+    # Only the content guess can be overridden by a pin. Keep its usual data class.
+    sensitive = sensitive or bool(private_cue)
     veto = detect_veto(
         text,
         shape=shape,
@@ -579,6 +619,7 @@ def gate(
             veto=veto,
             eligible=[veto.target],
             data_class=DATA_SENSITIVE if sensitive else DATA_OPEN,
+            pin_warnings=warnings,
         )
     eligible = eligible_for(shape, pools)
     removed_sensitive: list[str] = []

@@ -128,13 +128,13 @@ task text
    `research`, `writing`, `orchestration`). Privacy-critical: the shape is the
    federation key, so it can never be free text. Unknown maps to `orchestration`,
    which never routes away.
-2. **Veto** — hard gates, not scores. Needs this conversation's context, cross-repo
-   orchestration, private data, no clear acceptance check, or an explicit `--pool`
-   pin: these short-circuit to the current host (default `claude`), or to the
-   explicitly pinned pool, regardless of quota or complexity.
-   The private-data gate is a *safety net* only (see **Sensitive data** below):
-   several hosted free tiers (Gemini, Mistral) train on submitted prompts, so a
-   task carrying private data can **never** land on the `free` arm.
+2. **Veto** — context, cross-repo orchestration, private data or no clear
+   acceptance check can keep a task on the host (default `claude`). `--pool`
+   beats inference. A remote pin with `--private`, `--sensitive`, a configured
+   sensitive path or explicit `--needs-context` exits 2 without dispatch,
+   fallback or an impression. Pin the host or a local pool instead. A remote
+   pin over a private-content guess alone or at critical quota warns on stderr
+   and adds `+pin-over-private-cue` or `+pin-at-critical` to `why`.
 3. **Eligibility** — `pools.py` is a config-driven arm registry
    (`~/.config/route/pools.toml`); a new model is a config entry, not a code change.
    An arm that can only take *some* projects declares a `precheck`: a command run in the task's
@@ -797,8 +797,9 @@ The manifest can also come from stdin (`auto swarm -`). `name`, a non-empty
 match `[a-z0-9][a-z0-9-]{0,31}` and be unique; `hub` is reserved. `repo` must be
 a Git worktree and defaults to the current directory; `base` defaults to
 `HEAD`. Relative repo paths are relative to the command's working directory.
-`shape`, `tier`, `pool` and `sensitive` are optional unit overrides. A unit's
-pool or sensitivity takes precedence over the swarm flags.
+`shape`, `tier` and `pool` are optional unit overrides. A unit's pool takes
+precedence over the swarm pool. The manifest or a unit may set `private`,
+`sensitive` and `needs_context`. A unit cannot clear a run's remote restriction.
 
 Units in the same `(shape, tier, sensitive, pin)` cell reuse an eligible arm
 while it has capacity. Once full, a unit spills to another eligible arm with
@@ -836,7 +837,8 @@ information that cannot widen their task or bypass their check.
 | `--unit-timeout S` | Agent deadline, default 3600 seconds. |
 | `--check-timeout S` | Acceptance-check deadline, default 600 seconds. |
 | `--allow-network` | Enable Codex sandbox networking for this run only; refused for sensitive units. |
-| `--sensitive` | Apply sensitive routing to units unless explicitly overridden. |
+| `--sensitive` | Restrict units to the host and local pools. |
+| `--private`, `--needs-context` | Refuse remote pins and hold unpinned units for the host. |
 | `--no-quota` | Skip the single quota fetch for this swarm. |
 
 State lives under `ROUTE_STATE_DIR/swarms/<slug>-<UTC timestamp>/` (normally
@@ -987,7 +989,7 @@ disable this cost rule. Custom arms follow their configured cost class.
 
 Every task carries a `dataClass`: `open` (default) or `sensitive`. When a task
 is sensitive, remote providers other than the current host are removed at the
-**eligibility** stage (a veto, not a score, subject to explicit pool pins).
+**eligibility** stage. A pin cannot override an explicit sensitivity signal.
 The host stays eligible, and so do `local-batch` / `local-agent` — the only
 arms where the data physically never leaves the machine. Among the survivors,
 local arms are **preferred** over the host:
@@ -1009,8 +1011,8 @@ Sensitivity is detected from **explicit signals only**:
    A task naming a file under one of those paths is sensitive.
 
 Content matching for private material is an **additional safety net**: a hit
-treats the task as sensitive and prefers local arms. Explicit `--private`
-pins to the current host. Content matching must never be the only signal you
+treats an unpinned task as sensitive and prefers local arms. Explicit `--private`
+keeps unpinned work on the host. Content matching must never be the only signal you
 rely on: a false negative can send private data to a third party. When unsure,
 mark the task sensitive yourself.
 
@@ -1163,5 +1165,5 @@ Quota reads combine Claude agent advice and Codex/Kimi provider limits, using
 a 15-second probe timeout and a five-minute cache under `ROUTE_STATE_DIR`.
 Nonzero critical-quota exit codes retain their quota data; expired windows are
 ignored. Provider usage at 95% is considered critical. Sensitive routing keeps
-the current host and local pools eligible, excluding other remote providers
-unless the user explicitly pins a pool (the existing pin policy).
+the current host and local pools eligible and excludes other remote providers
+even when explicitly pinned.

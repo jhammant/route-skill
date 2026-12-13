@@ -73,8 +73,12 @@ next to the existing ones in tests/api/. Goal check: pytest -q tests/api
 
 `--session ID` takes the digest from another session (default: this one).
 
-/ultra sends work to remote pools and has no sensitive mode. For private code
-or data, use `/route --sensitive`.
+Builds with `--private`, `--sensitive`, explicit `--needs-context` or a goal
+naming a path in `sensitive.toml` restrict every role to the host and local
+pools. A conflicting `--pool` exits 2 before planning. Generated unit pins
+also pass through route's safety gate before workers start. A protection
+on any planned unit applies to the whole build because units can merge.
+Research and team modes do not support these flags.
 
 ## 3. Run it
 
@@ -419,6 +423,6 @@ same kind of team, offer to write one.
 - A question one search answers: answer it here, without `--research`.
 - A question with one right answer and no sides to weigh: `--research`, not
   `--team`.
-- Private or sensitive data: use `/route --sensitive`.
+- For private or sensitive research and team questions, use `/route --sensitive`.
 - When the user wants to approve dispatch: use /route, or `route swarm`, which
   asks once for the whole swarm.

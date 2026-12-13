@@ -29,8 +29,9 @@ from types import SimpleNamespace
 
 from . import caps, cli
 from .digest import digest_preamble, write_digest
-from .eligibility import gate_keys
+from .eligibility import check_pin, gate_keys, is_remote
 from .pools import Pool, pool_family, pools_for_host
+from .sensitive import detect_sensitive
 from .storage import atomic_write, state_dir
 from .swarm_dispatch import (is_artefact, render_brief, run_swarm_manifest, signal_tree, stage_argv,
                              swarm_dir)
@@ -1130,7 +1131,8 @@ def _report(run: Run, goal: str, plan: Plan | None, arms: dict[str, str], integr
 def run_ultra(goal: str, *, repo: str | Path = ".", base: str = "HEAD", context: str = "brief",
               session: str | None = None, max_units: int = 10, max_parallel: int = 6,
               plan_only: bool = False, allow_lower: bool = False, json_out: bool = False,
-              host: str = "claude", pin: tuple[str, ...] | list[str] = ()) -> int:
+              host: str = "claude", pin: tuple[str, ...] | list[str] = (),
+              private: bool = False, sensitive: bool = False, needs_context: bool = False) -> int:
     """One whole run; exit 0 when the goal check passed on the integration branch with
     every unit merged, 1 when anything failed, 2 when it could not plan or nothing was usable."""
     goal = goal.strip()
@@ -1145,6 +1147,8 @@ def run_ultra(goal: str, *, repo: str | Path = ".", base: str = "HEAD", context:
     if base_sha is None:
         print(f"route ultra: {repo_path} is not a git work tree with commit {base!r}", file=sys.stderr)
         return 2
+    flags = {"private": private, "sensitive": detect_sensitive(goal, flag=sensitive), "needs_context": needs_context}
+    safety = {key: True for key, active in flags.items() if active}
     if pin:
         known = pools_for_host(cli.load_pools(), host)
         unknown = sorted(set(pin) - set(known))
@@ -1152,6 +1156,12 @@ def run_ultra(goal: str, *, repo: str | Path = ".", base: str = "HEAD", context:
             print(f"route ultra: --pool names no such pool: {', '.join(unknown)} (pools: {', '.join(sorted(known))})",
                   file=sys.stderr)
             return 2
+        try:
+            for arm in pin:
+                check_pin(arm, known, host=host, **safety)
+        except cli.PlanningError as exc:
+            print(f"route ultra: {exc}", file=sys.stderr)
+            return exc.exit_code
     set_pin(pin)
     run = Run(new_run_id(goal), goal, repo_path, base, host)
     with run.lock:
@@ -1168,7 +1178,13 @@ def run_ultra(goal: str, *, repo: str | Path = ".", base: str = "HEAD", context:
     print(f"ultra: run {run.id} at {run.dir}", flush=True)
     try:
         return _execute(run, goal, repo_path, base, base_sha, context, session, max_units, max_parallel,
-                        plan_only, allow_lower, json_out, host)
+                        plan_only, allow_lower, json_out, host, safety)
+    except cli.PlanningError as exc:
+        with run.lock:
+            run.progress["notes"].append(str(exc))
+        run.finish("failed", exc.exit_code)
+        print(f"route ultra: {exc}", file=sys.stderr)
+        return exc.exit_code
     except KeyboardInterrupt:
         run.finish("interrupted", 130)
         print("ultra: interrupted", file=sys.stderr)
@@ -1181,10 +1197,17 @@ def _give_up(run: Run, reason: str, json_out: bool, usage_before: dict, plan: Pl
     return _report(run, run.progress["goal"], plan, {}, {}, usage_before, 2, json_out)
 
 
+def _safe_pools(pools: dict[str, Pool], host: str) -> dict[str, Pool]:
+    return {arm: pool for arm, pool in pools.items() if not is_remote(arm, pools, host)}
+
+
 def _execute(run: Run, goal: str, repo: Path, base: str, base_sha: str, context: str, session: str | None,
              max_units: int, max_parallel: int, plan_only: bool, allow_lower: bool, json_out: bool,
-             host: str) -> int:
+             host: str, safety: dict[str, bool] | None = None) -> int:
     pools = pools_for_host(cli.load_pools(), host)
+    # Reviewers and cap retries can ignore a worker pin. Restrict all roles for a protected run.
+    if safety:
+        pools = _safe_pools(pools, host)
     quota = cli.fetch_quota()
     usage_before = cli.fetch_usage()
     with run.lock:
@@ -1208,6 +1231,11 @@ def _execute(run: Run, goal: str, repo: Path, base: str, base_sha: str, context:
             print(f"route ultra: {reason}", file=sys.stderr, flush=True)
         return _give_up(run, reason, json_out, usage_before)
 
+    # A planner can introduce a sensitive path absent from the goal. Check its pins
+    # even for --plan-only, then carry the protection into the swarm and later roles.
+    plan.safety.update(safety or {})
+    if detect_sensitive("\n".join([plan.shared, *(unit.task for unit in plan.units)])):
+        plan.safety["sensitive"] = True
     run.step("assigning", "choosing an arm per unit")
     arms: dict[str, str] = {}
     for unit in plan.units:
@@ -1217,6 +1245,8 @@ def _execute(run: Run, goal: str, repo: Path, base: str, base_sha: str, context:
                 run.progress["held"].append({"id": unit.id, "reason": "no usable model has quota"})
             run.unit(unit.id, state="held", tier=unit.tier, reason="no usable model has quota")
         else:
+            if plan.safety:
+                check_pin(arm, pools, host=host, **plan.safety)
             arms[unit.id] = arm
             run.unit(unit.id, arm=arm, tier=unit.tier, state="planned")
     atomic_write(run.dir / "plan.json", json.dumps(
@@ -1229,6 +1259,8 @@ def _execute(run: Run, goal: str, repo: Path, base: str, base_sha: str, context:
         return _give_up(run, "no usable model has quota for any unit", json_out, usage_before, plan)
 
     manifest = to_manifest(plan, repo=repo, base=base_sha, swarm_id=run.id, arms=arms)
+    if plan.safety:
+        pools = _safe_pools(pools, host)
     if context_note:
         manifest["shared"] = f"{context_note}\n\n{manifest['shared']}".strip()
     atomic_write(run.dir / "manifest.json", json.dumps(manifest, indent=2) + "\n")

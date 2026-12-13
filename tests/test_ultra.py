@@ -180,6 +180,72 @@ def settle_recorder(monkeypatch):
 
 # -- the whole run -------------------------------------------------------------
 
+@pytest.mark.parametrize("flag", ["--sensitive", "--private", "--needs-context"])
+def test_unsafe_build_pin_refused_before_planner(repo, fake, capsys, flag):
+    # Arrange
+    write_plan(fake, plan(two_units()))
+    # Act
+    code = cli.main_ultra(["--repo", str(repo), "--host", "claude", flag, "--pool", "claude",
+                           "--pool", "codex", "Create two files"])
+    # Assert
+    err = capsys.readouterr().err
+    assert code == 2 and flag in err and "codex" in err
+    assert not (fake / "calls.log").exists() and not state_dir().exists()
+
+
+@pytest.mark.parametrize("plan_only", [False, True])
+def test_ultra_generated_pin_refuses_sensitive_unit_before_any_worker(repo, fake, capsys, plan_only):
+    # Arrange: only the planner's second unit names a protected path.
+    (Path(os.environ["ROUTE_CONFIG_DIR"]) / "sensitive.toml").write_text('paths = ["/client/*"]\n')
+    workers = two_units()
+    workers[1]["task"] += " Read /client/file.txt"
+    write_plan(fake, plan(workers))
+
+    # Act
+    code = run_ultra("Create two files", repo=repo, plan_only=plan_only)
+
+    # Assert
+    assert code == 2 and "--sensitive" in capsys.readouterr().err
+    assert [role for _, role, *_ in calls(fake)] == ["planner"]
+    assert not (state_dir() / "swarms").exists()
+    [progress] = (state_dir() / "ultra").glob("*/progress.json")
+    assert json.loads(progress.read_text())["state"] == "failed"
+
+
+def test_ultra_keeps_protection_when_units_merge(repo, fake, capsys):
+    # Arrange
+    workers = two_units()
+    workers[1].update(touches=workers[0]["touches"], sensitive=True)
+    write_plan(fake, plan(workers))
+
+    # Act
+    code = run_ultra("Create two files", repo=repo)
+
+    # Assert
+    assert code == 2 and "--sensitive" in capsys.readouterr().err
+    assert [role for _, role, *_ in calls(fake)] == ["planner"]
+
+
+def test_sensitive_goal_stays_local_through_review_even_if_planner_omits_path(repo, fake, monkeypatch):
+    # Arrange: make the fake build arm local, with a remote reviewer available.
+    config = Path(os.environ["ROUTE_CONFIG_DIR"])
+    (config / "sensitive.toml").write_text('paths = ["/client/*"]\n')
+    pools = config / "pools.toml"
+    pools.write_text(pools.read_text().replace("remote = true", "remote = false", 1))
+    write_plan(fake, plan(two_units()))
+    monkeypatch.setenv("ROUTE_JEV", "1")
+    monkeypatch.setattr(cli.jevclass, "classify", lambda *_: pytest.fail("sent protected unit to Jev"))
+
+    # Act
+    code = run_ultra("Create two files for /client/acme", repo=repo)
+
+    # Assert
+    assert code == 0
+    assert {binary for binary, *_ in calls(fake)} == {"fake-anthropic"}
+    _, run_dir = latest_run()
+    assert json.loads((run_dir / "manifest.json").read_text())["sensitive"] is True
+
+
 def test_full_run_builds_reviews_fixes_integrates_and_settles(repo, fake, monkeypatch, capsys):
     # Arrange: two units; a cross-family review of alpha finds a real bug that the author fixes in one pass.
     write_plan(fake, plan(two_units()))

@@ -118,8 +118,11 @@ def load_manifest(source: str | Path | dict) -> dict:
                 raise ValueError(f"unit {identity} has an invalid {field}")
         if "pool" in unit and (not isinstance(unit["pool"], str) or not unit["pool"].strip()):
             raise ValueError(f"unit {identity} pool must be a non-empty string")
-        if "sensitive" in unit and not isinstance(unit["sensitive"], bool):
-            raise ValueError(f"unit {identity} sensitive must be boolean")
+    for item in [manifest, *units]:
+        for field in ("private", "sensitive", "needs_context"):
+            if field in item and not isinstance(item[field], bool):
+                where = "swarm" if item is manifest else f"unit {item['id']}"
+                raise ValueError(f"{where} {field} must be boolean")
     for field, default in (("repo", "."), ("base", "HEAD"), ("shared", "")):
         value = manifest.setdefault(field, default)
         if not isinstance(value, str) or (field != "shared" and not value.strip()):
@@ -157,13 +160,16 @@ class Assignment:
         return not self.plan["shape"].startswith("batch:") and not self.ctx.task_on_stdin
 
 
-def _options(args: argparse.Namespace, unit: dict) -> argparse.Namespace:
+def _options(args: argparse.Namespace, manifest: dict, unit: dict) -> argparse.Namespace:
+    run_sensitive = args.sensitive or manifest.get("sensitive", False)
     return argparse.Namespace(
         host=args.host, pool=unit.get("pool", args.pool),
-        sensitive=unit.get("sensitive", args.sensitive),
+        sensitive=unit.get("sensitive", run_sensitive), run_sensitive=run_sensitive, no_jev=run_sensitive,
         shape=unit.get("shape"), tier=unit.get("tier"), no_quota=args.no_quota,
-        allow_network=args.allow_network, private=False, no_acceptance=False,
-        needs_context=False, cross_repo=False, llm_shape=False, swarm=None,
+        allow_network=args.allow_network, no_acceptance=False,
+        private=args.private or manifest.get("private", False) or unit.get("private", False),
+        needs_context=args.needs_context or manifest.get("needs_context", False) or unit.get("needs_context", False),
+        cross_repo=False, llm_shape=False, swarm=None,
     )
 
 
@@ -174,9 +180,9 @@ def assign_units(manifest: dict, args: argparse.Namespace, quota: dict) -> tuple
     counts: Counter = Counter()
     for unit in manifest["units"]:
         text = "\n\n".join(part for part in (manifest["shared"], unit["task"]) if part)
-        opts = _options(args, unit)
+        opts = _options(args, manifest, unit)
         plan, ctx = cli.plan_task(text, opts, quota=quota, record=False)
-        if plan["why"].startswith("veto:") and plan["why"] != "veto:user-pin":
+        if ctx.result.veto and ctx.result.veto.name != "user-pin":
             held.append({"id": unit["id"], "reason": f"{plan['why']}: {plan['veto']['reason']}"})
             continue
         cell = (plan["shape"], plan["tier"], plan["data_class"], opts.pool)
@@ -188,7 +194,7 @@ def assign_units(manifest: dict, args: argparse.Namespace, quota: dict) -> tuple
 
         previous = [arm for arm in cells[cell] if arm in plan["eligible"]]
         reused = next((arm for arm in previous if has_room(arm)), None)
-        if reused is not None:
+        if reused is not None and not ctx.result.pin_warnings:
             plan.update(chosen=reused, why="swarm:same-cell")
         # If every earlier assignment in this cell is full, make that spill
         # explicit even when the fresh bandit sample happened to pick elsewhere.
@@ -742,7 +748,8 @@ def run_swarm_manifest(manifest: dict | str | Path, *, host: str = "claude", max
     after every worker has stopped, so the caller can stop its own run too.
     """
     # The ``route swarm`` flags, with the ones a programmatic caller never types at rest.
-    args = argparse.Namespace(manifest=None, host=host, pool=None, sensitive=False, plan_only=False,
+    args = argparse.Namespace(manifest=None, host=host, pool=None, sensitive=False, private=False,
+                              needs_context=False, plan_only=False,
                               no_quota=no_quota, allow_network=allow_network, no_amail=no_amail, ttl=ttl,
                               max_parallel=max_parallel, unit_timeout=unit_timeout, check_timeout=check_timeout)
     try:

@@ -135,7 +135,7 @@ def test_community_counts_discounted_04_before_merging(tmp_path):
     result = pull(str(source), fed, trust="community")
     assert result["discount"] == COMMUNITY_DISCOUNT == 0.4
 
-    arm = fed.data["cells"]["coding:refactor:hard"]["arms"]["codex"]
+    arm = fed.data["cells"]["coding:refactor:hard"]["arms"]["codex|gpt-5.6-sol"]
     assert arm["alpha"] == pytest.approx(4.0)   # 10 * 0.4
     assert arm["beta"] == pytest.approx(2.0)    # 5 * 0.4
     assert fed.contributors("coding:refactor:hard") == 50
@@ -143,7 +143,7 @@ def test_community_counts_discounted_04_before_merging(tmp_path):
     # Team counts get the gentler 0.7x discount.
     fed2 = FederationState(tmp_path / "fed2.json")
     pull(str(source), fed2, trust="team")
-    arm2 = fed2.data["cells"]["coding:refactor:hard"]["arms"]["codex"]
+    arm2 = fed2.data["cells"]["coding:refactor:hard"]["arms"]["codex|gpt-5.6-sol"]
     assert arm2["alpha"] == pytest.approx(7.0)  # 10 * 0.7
     assert TEAM_DISCOUNT == 0.7
 
@@ -155,7 +155,7 @@ def test_pulled_priors_seed_the_router(router, tmp_path):
         "schema": 1,
         "records": [{
             "schema": 1, "context": "coding:refactor:hard", "arm": "kimi",
-            "model": "kimi", "alpha": 100, "beta": 5,
+            "model": "kimi-k2", "alpha": 100, "beta": 5,
         }],
     }))
     fed = FederationState(tmp_path / "fed.json")

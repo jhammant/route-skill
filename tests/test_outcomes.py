@@ -36,28 +36,32 @@ def test_escalated_from_arm_receives_a_negative_outcome(router, pools, storage):
     shape, tier = "coding:implement", "moderate"
     router.select(shape, tier, ["claude", "codex"], record_impression=False)
     key = f"{cell_name(shape, tier)}:impression"
-    before = storage.counts(key)["codex"]
-    accepted_before = storage.counts(f"{cell_name(shape, tier)}:accepted")["codex"]
+    before = storage.counts(key)[router.key("codex")]
+    accepted_before = storage.counts(f"{cell_name(shape, tier)}:accepted")[router.key("codex")]
 
     escalate(router, shape, tier, "codex", ["claude", "codex"], pools)
 
-    after = storage.counts(key)["codex"]
-    accepted_after = storage.counts(f"{cell_name(shape, tier)}:accepted")["codex"]
+    after = storage.counts(key)[router.key("codex")]
+    accepted_after = storage.counts(f"{cell_name(shape, tier)}:accepted")[router.key("codex")]
     assert after == before + 1          # one more impression...
     assert accepted_after == accepted_before  # ...with no reward = negative
 
 
-def test_record_outcome_records_cumulative_events(router, storage):
+def test_host_acceptance_does_not_invent_verification(router, storage):
+    # Arrange
     shape, tier = "coding:debug", "simple"
+    cell, key = cell_name(shape, tier), router.key("claude")
+
+    # Act
     record_outcome(router, shape, tier, "claude", "accepted")
-    cell = cell_name(shape, tier)
-    assert storage.counts(f"{cell}:accepted")["claude"] == 1
-    assert storage.counts(f"{cell}:verified")["claude"] == 1
-    assert storage.counts(f"{cell}:completed")["claude"] == 1
+
+    # Assert
+    assert router.observed_counts(shape, tier) == {"claude": (0.5, 0)}
+    assert storage.counts(f"{cell}:verified") == {}
+    assert storage.counts(f"{cell}:completed")[key] == 1
 
     record_outcome(router, shape, tier, "claude", "verified")
-    assert storage.counts(f"{cell}:accepted")["claude"] == 1  # unchanged
-    assert storage.counts(f"{cell}:verified")["claude"] == 2
-
     record_outcome(router, shape, tier, "claude", "failed")
-    assert storage.counts(f"{cell}:completed")["claude"] == 2  # unchanged
+    assert storage.counts(f"{cell}:verified")[key] == 1
+    assert storage.counts(f"{cell}:completed")[key] == 2
+    assert router.observed_counts(shape, tier) == {"claude": (1.5, 1)}

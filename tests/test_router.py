@@ -38,14 +38,14 @@ def test_enough_successes_flip_selection_to_the_unfavoured_arm(router):
     before = router.select(shape, tier, eligible, record_impression=False)
     assert before in ("claude", "codex")
 
-    for _ in range(20):
+    for _ in range(40):
         router.reward(shape, tier, "kimi", REWARD_EVENT)
 
     after = router.select(shape, tier, eligible, record_impression=False)
     assert after == "kimi"
     # And the flip shows up as real observations, not prior tweaking.
     alpha, beta = router.observed_counts(shape, tier)["kimi"]
-    assert alpha == 20
+    assert (alpha, beta) == (40, 0)
 
 
 def test_priors_seeded_only_once(router, storage):

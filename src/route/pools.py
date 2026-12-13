@@ -9,6 +9,8 @@ its cost class, and its pinned model identity (model + quant + version — a
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import re
 from dataclasses import dataclass, field, replace
@@ -44,7 +46,7 @@ CODEX_DEFAULT_MODEL = "gpt-6-astra"
 DEEPSEEK_SKILL = str(Path.home() / ".claude" / "skills" / "deepseek" / "scripts" / "deepseek")
 
 
-def codex_model(config_path: str | Path | None = None) -> Model:
+def _codex_settings(config_path: str | Path | None = None) -> tuple[Model, str]:
     """The model ``codex exec`` will actually use — read, not assumed.
 
     ``codex exec`` inherits ``model`` from ``$CODEX_HOME/config.toml``
@@ -59,11 +61,14 @@ def codex_model(config_path: str | Path | None = None) -> Model:
     try:
         raw = tomllib.loads(Path(config_path).read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return Model(name=CODEX_DEFAULT_MODEL)
-    name = raw.get("model")
-    if not isinstance(name, str) or not name.strip():
-        return Model(name=CODEX_DEFAULT_MODEL)
-    return Model(name=name.strip())
+        raw = {}
+    name, effort = raw.get("model"), raw.get("model_reasoning_effort")
+    return (Model(name.strip() if isinstance(name, str) and name.strip() else CODEX_DEFAULT_MODEL),
+            effort.strip() if isinstance(effort, str) and effort.strip() else "default")
+
+
+def codex_model(config_path: str | Path | None = None) -> Model:
+    return _codex_settings(config_path)[0]
 
 
 @dataclass(frozen=True)
@@ -75,14 +80,21 @@ class Model:
     version: str = ""
 
     def ident(self) -> str:
+        if not self.name.strip() or self.name == "unknown":
+            return "unknown"
+        # Reserve the middle field for quantisation. A quant and a version
+        # with the same spelling must never describe the same model.
         parts = [self.name]
         if self.quant:
-            parts.append(self.quant)
-        if self.version:
+            parts.extend((self.quant, self.version))
+        elif self.version:
             parts.append(self.version)
         ident = "@".join(parts)
-        # Federation-safe: no whitespace, no path separators, ever.
-        return re.sub(r"[\s/\\]+", "-", ident)
+        if (all("@" not in p for p in parts) and not ident.endswith(":rewards")
+                and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+:@-]{0,127}", ident)):
+            return ident
+        # Avoid folding two paths or aliases into one federation-safe label.
+        return "model-" + hashlib.sha256(repr(parts).encode()).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -148,6 +160,7 @@ class Pool:
     #: Set it in pools.toml when a model's name says nothing about its standing (a new release, a new
     #: vendor, a local model that has caught up). None: ultra infers the tier from the model's name.
     rank: int | None = None
+    effort: str = "default"
 
     def __post_init__(self) -> None:
         if self.endpoint:
@@ -204,10 +217,25 @@ def _rank(name: str, spec: dict) -> int | None:
     return rank
 
 
+def _provider_model(arm: str) -> str:
+    """Read the provider's configured model only when Route has no override."""
+    if arm == "claude":
+        path, parse, key = Path.home() / ".claude/settings.json", json.loads, "model"
+    else:
+        path, parse, key = Path.home() / ".kimi-code/config.toml", tomllib.loads, "default_model"
+    try:
+        settings = parse(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "unknown"
+    model = settings.get(key) if isinstance(settings, dict) else None
+    return model.strip() if isinstance(model, str) and model.strip() else "unknown"
+
+
 def _default_pools() -> dict[str, Pool]:
     def strength(name: str) -> int:
         return STRENGTH_ORDER.index(name)
 
+    codex, effort = _codex_settings()
     return {
         "claude": Pool(
             name="claude",
@@ -216,7 +244,6 @@ def _default_pools() -> dict[str, Pool]:
             cost="included",
             strength=strength("claude"),
             dispatch="",  # "stay" — the task is already here
-            model=Model(name="claude"),
         ),
         "codex": Pool(
             name="codex",
@@ -227,7 +254,8 @@ def _default_pools() -> dict[str, Pool]:
             strength=strength("codex"),
             dispatch="codex exec --sandbox workspace-write {task}",
             probe="codex exec {task}",
-            model=codex_model(),
+            model=codex,
+            effort=effort,
             parallel_limit=4,
         ),
         "kimi": Pool(
@@ -238,7 +266,6 @@ def _default_pools() -> dict[str, Pool]:
             strength=strength("kimi"),
             dispatch="kimi -p {task}",
             probe="kimi -p {task}",
-            model=Model(name="kimi"),
             parallel_limit=30,  # /usages parallel.limit, ADVANCED
         ),
         "deepseek": Pool(
@@ -305,15 +332,18 @@ def load_pools(path: str | Path | None = None) -> dict[str, Pool]:
     """Shipped arms, overlaid with the user's pools.toml if present."""
     pools = _default_pools()
     path = Path(path) if path is not None else config_dir() / "pools.toml"
-    if not path.is_file():
-        return pools
-    raw = tomllib.loads(path.read_text(encoding="utf-8"))
+    raw = tomllib.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
     for name, spec in (raw.get("pools") or {}).items():
         shapes = tuple(spec.get("shapes", ()))
         unknown = [s for s in shapes if s not in SHAPES]
         if unknown:
             raise ValueError(f"pools.toml: {name} declares unknown shapes {unknown}")
         model_spec = spec.get("model") or {}
+        effort = spec.get("effort") or model_spec.get("effort")
+        if not effort:
+            match = re.search(r"(?:--effort[= ]|model_reasoning_effort=)[\'\"]?([\w-]+)",
+                              str(spec.get("dispatch", "")))
+            effort = match[1] if match else pools["codex"].effort if name == "codex" else "default"
         pools[name] = Pool(
             name=name,
             shapes=shapes,
@@ -340,9 +370,14 @@ def load_pools(path: str | Path | None = None) -> dict[str, Pool]:
             claude_cli=bool(spec.get("claude_cli", False)),
             family=str(spec.get("family", "")),
             rank=_rank(name, spec),
+            effort=str(effort),
         )
         if pools[name].prior_like and pools[name].prior_like == name:
             raise ValueError(f"pools.toml: {name} cannot take its priors from itself")
+    for arm in ("claude", "kimi"):
+        pool = pools[arm]
+        if pool.model.ident() == "unknown":
+            pools[arm] = replace(pool, model=replace(pool.model, name=_provider_model(arm)))
     return pools
 
 

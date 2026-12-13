@@ -25,11 +25,11 @@ import urllib.request
 from pathlib import Path
 
 from .complexity import TIERS
-from .pools import Pool
+from .pools import Pool, load_pools
 from .router import Router, parse_cell
 from .shapes import SHAPES
 from .stats import Stats
-from .storage import state_dir
+from .storage import evidence_key, state_dir
 
 SCHEMA = 1
 
@@ -108,7 +108,7 @@ class FederationState:
         for rec in records:
             cell = cells.setdefault(rec["context"], {"contributors": 0, "arms": {}})
             arm = cell["arms"].setdefault(
-                rec["arm"], {"model": rec["model"], "alpha": 0.0, "beta": 0.0}
+                evidence_key(rec["arm"], rec["model"]), {"model": rec["model"], "alpha": 0.0, "beta": 0.0}
             )
             arm["alpha"] += rec["alpha"] * discount
             arm["beta"] += rec["beta"] * discount
@@ -116,10 +116,14 @@ class FederationState:
             if context in cells:
                 cells[context]["contributors"] += int(n)
 
-    def community_priors(self) -> dict[str, dict[str, tuple[float, float]]]:
+    def community_priors(self, models: dict[str, str] | None = None) -> dict[str, dict[str, tuple[float, float]]]:
         """{cell: {arm: (alpha, beta)}} for seeding the Router's priors."""
+        # Old unqualified aggregates may mix models. Retain them for audit only.
+        if models is None:
+            models = {arm: p.model.ident() for arm, p in load_pools().items()}
         return {
-            context: {arm: (a["alpha"], a["beta"]) for arm, a in cell["arms"].items()}
+            context: {arm: (a["alpha"], a["beta"]) for arm, model in models.items()
+                      if (a := cell["arms"].get(evidence_key(arm, model)))}
             for context, cell in self.data["cells"].items()
         }
 
@@ -127,16 +131,13 @@ class FederationState:
 # -- export -------------------------------------------------------------------
 
 
-def _collect_observed(router: Router) -> dict[str, dict[str, tuple[int, int]]]:
-    """{context: {arm: (alpha, beta)}} of real observations, priors subtracted."""
-    cells: set[tuple[str, str]] = set()
-    for key in router.storage.keys("route:"):
-        parsed = parse_cell(key)
-        if parsed is not None:
-            cells.add(parsed)
-    out: dict[str, dict[str, tuple[int, int]]] = {}
+def _collect_observed(router: Router) -> dict:
+    """Only versioned local observations, including retired models under their own ID."""
+    cells = {cell for key in router.storage.keys("route:") if (cell := parse_cell(key))}
+    out = {}
     for shape, tier in sorted(cells):
-        observed = router.observed_counts(shape, tier)
+        observed = {key: counts for key, counts in router.history(shape, tier).items()
+                    if key[1] and key[1] != "unknown"}
         if observed:
             out[f"{shape}:{tier}"] = observed
     return out
@@ -171,17 +172,16 @@ def export(
                 "reason": f"k-anonymity: {contributors} contributor(s) < {k}",
             })
             continue
-        for arm, (alpha, beta) in sorted(arms.items()):
+        for (arm, model), (alpha, beta) in sorted(arms.items()):
             total = alpha + beta
             if total > cap:
                 scale = cap / total
                 alpha, beta = round(alpha * scale), round(beta * scale)
-            pool = pools.get(arm)
             records.append({
                 "schema": SCHEMA,
                 "context": context,
                 "arm": arm,
-                "model": pool.model.ident() if pool else "unknown",
+                "model": model,
                 "alpha": alpha,
                 "beta": beta,
             })

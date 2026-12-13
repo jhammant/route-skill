@@ -9,8 +9,6 @@ from __future__ import annotations
 import json
 from types import SimpleNamespace
 
-import pytest
-
 from route.cli import main_auto, main
 from route.router import Router, cell_name
 from route.stats import Stats
@@ -31,7 +29,8 @@ def _stub_dispatch(monkeypatch, rc: int):
 
 
 def _counts(cell: str, event: str) -> dict:
-    return JsonStorage(state_dir() / "bandits.json").counts(f"{cell}:{event}")
+    counts = JsonStorage().counts(f"{cell}:{event}")
+    return {key.split("|")[0]: count for key, count in counts.items()}
 
 
 def _last_decision() -> dict:
@@ -49,7 +48,7 @@ def test_successful_dispatch_records_completed(monkeypatch, capsys):
     assert _counts(cell, "completed") == {"codex": 1}
     assert "accepted" not in _counts(cell, "accepted") or _counts(cell, "accepted")["codex"] == 7  # seed only
     assert _last_decision()["outcome_events"] == ["completed"]
-    assert "route outcome --shape coding:test --tier hard --arm codex --outcome accepted" in capsys.readouterr().out
+    assert f"route settle --decision {_last_decision()['decision_id']}" in capsys.readouterr().out
 
 
 def test_failed_dispatch_records_failed_and_no_reward(monkeypatch, capsys):
@@ -61,32 +60,32 @@ def test_failed_dispatch_records_failed_and_no_reward(monkeypatch, capsys):
     assert "outcome: failed (exit 3" in capsys.readouterr().out
 
 
-def test_pinned_dispatch_is_a_seeded_trial(monkeypatch):
-    """A --pool pin never ran select(); the trial must still be evidence."""
+def test_pinned_dispatch_is_seeded_but_unsettled(monkeypatch):
+    """A --pool pin never ran select(); completion alone is neutral."""
     _stub_dispatch(monkeypatch, 0)
     main_auto([*ARGS, "write tests for the parser"])
     router = Router(storage=JsonStorage(state_dir() / "bandits.json"))
     post = router.posterior("coding:test", "hard")
-    assert post["codex"] == (8.0, 3.0)   # prior Beta(8,2) + one trial, not yet accepted
+    assert post["codex"] == (8.0, 2.0)   # prior Beta(8,2) only
     assert post["claude"] == (5.0, 5.0)  # the rest of the cell was seeded too
-    assert router.observed_counts("coding:test", "hard") == {"codex": (0, 1.0)}
+    assert router.observed_counts("coding:test", "hard") == {}
 
 
 def test_accepted_after_auto_completed_does_not_double_count(monkeypatch, capsys):
     _stub_dispatch(monkeypatch, 0)
     main_auto([*ARGS, "write tests for the parser"])
     capsys.readouterr()
-    assert main(["outcome", "--shape", "coding:test", "--tier", "hard",
+    assert main(["outcome", "--decision", _last_decision()["decision_id"], "--shape", "coding:test", "--tier", "hard",
                  "--arm", "codex", "--outcome", "accepted"]) == 0
     report = json.loads(capsys.readouterr().out)
     assert report["already"] == ["completed"]
-    assert report["events"] == ["verified", "accepted"]
+    assert report["events"] == ["accepted"]
     cell = cell_name("coding:test", "hard")
     assert _counts(cell, "completed") == {"codex": 1}
-    assert _counts(cell, "verified") == {"codex": 1}
+    assert _counts(cell, "verified") == {}
     router = Router(storage=JsonStorage(state_dir() / "bandits.json"))
-    assert router.observed_counts("coding:test", "hard") == {"codex": (1.0, 0)}
-    assert sorted(_last_decision()["outcome_events"]) == ["accepted", "completed", "verified"]
+    assert router.observed_counts("coding:test", "hard") == {"codex": (0.5, 0)}
+    assert sorted(_last_decision()["outcome_events"]) == ["accepted", "completed"]
 
 
 def test_manual_outcome_without_a_dispatch_still_records(capsys):
@@ -102,4 +101,4 @@ def test_manual_outcome_without_a_dispatch_still_records(capsys):
 def test_manual_failed_counts_the_trial(capsys):
     main(["outcome", "--shape", "coding:debug", "--tier", "simple",
           "--arm", "kimi", "--outcome", "failed"])
-    assert _counts(cell_name("coding:debug", "simple"), "impression") == {"kimi": 1}
+    assert Router().observed_counts("coding:debug", "simple") == {"kimi": (0, 1)}

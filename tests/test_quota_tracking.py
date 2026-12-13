@@ -65,7 +65,7 @@ def test_no_quota_flag_skips_snapshots(monkeypatch):
 def test_stats_quota_report(monkeypatch, capsys):
     _stub(monkeypatch, [{"codex": {"weekly": 2.0}}, {"codex": {"weekly": 3.0}}])
     main_auto([*ARGS, "write tests"])
-    main(["outcome", "--shape", "coding:test", "--tier", "hard", "--arm", "codex", "--outcome", "accepted"])
+    main(["outcome", "--decision", Stats().decisions()[0]["decision_id"], "--outcome", "accepted"])
     _stub(monkeypatch, [{"codex": {"weekly": 3.0}}, {"codex": {"weekly": 6.0}}], rc=1)
     main_auto([*ARGS, "write more tests"])
     main(["--no-llm", "--no-quota", "--plan-only", "--pool", "codex", "plan only"])  # not a dispatch

@@ -12,7 +12,8 @@ import tempfile
 import unicodedata
 from pathlib import Path
 
-from .storage import atomic_write, state_dir
+from .pools import load_pools
+from .storage import evidence_write, recover, state_dir, state_lock
 
 MAX_ROWS = 2000
 STOP_WORDS = frozenset("a an and are as at be by for from in is it of on or the this to with".split())
@@ -68,40 +69,59 @@ class TaskMemory:
         return sorted(hmac.new(salt, token.encode("utf-8"), hashlib.sha256).hexdigest()
                       for token in normalise_tokens(text))
 
+    def fingerprint(self, text: str) -> str:
+        """Bind a delayed retry to this exact brief and working directory."""
+        data = (os.getcwd() + "\0" + text).encode()
+        return hmac.new(self._salt(), data, hashlib.sha256).hexdigest()
+
     def rows(self) -> list[dict]:
+        recover(self.path.parent)
         try:
             rows = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return []
         return rows if isinstance(rows, list) else []
 
-    def remember(self, decision_id: str, text: str, shape: str, tier: str, arm: str) -> None:
-        rows = self.rows()
-        if any(row["decision_id"] == decision_id for row in rows):
-            return
-        rows.append({"decision_id": decision_id, "tokens": self.tokens(text),
-                     "shape": shape, "tier": tier, "arm": arm, "score": None})
-        self._save(rows)
-
-    def settle(self, decision_id: str, score: float) -> None:
-        rows = self.rows()
-        for row in rows:
-            if row["decision_id"] == decision_id:
-                row["score"] = score
-                self._save(rows)
+    def remember(self, decision_id: str, text: str, shape: str, tier: str, arm: str, *,
+                 model: str | None = None) -> None:
+        if model is None:
+            pool = load_pools().get(arm)
+            model = pool.model.ident() if pool else "unknown"
+        with state_lock(self.path.parent):
+            rows = self.rows()
+            if any(row["decision_id"] == decision_id for row in rows):
                 return
+            rows.append({"decision_id": decision_id, "tokens": self.tokens(text),
+                         "shape": shape, "tier": tier, "arm": arm, "model": model, "score": None})
+            self._save(rows)
+
+    def settle(self, decision_id: str, score: float | None, weight: float = 1.0) -> None:
+        with state_lock(self.path.parent):
+            rows = self.rows()
+            for row in rows:
+                if row["decision_id"] == decision_id:
+                    row.update(score=score, weight=weight)
+                    self._save(rows)
+                    return
 
     def _save(self, rows: list[dict]) -> None:
-        atomic_write(self.path, json.dumps(rows[-self.max_rows:], sort_keys=True))
+        evidence_write(self.path, json.dumps(rows[-self.max_rows:], sort_keys=True))
 
     def neighbours(self, text: str, shape: str, eligible: list[str], *,
-                   k: int = 5, minimum: float = 0.25) -> list[dict]:
+                   k: int = 5, minimum: float = 0.25, models: dict | None = None) -> list[dict]:
         tokens = set(self.tokens(text))
+        if models is None:
+            models = {arm: pool.model.ident() for arm, pool in load_pools().items()}
         found = []
         for row in self.rows():
             if row["shape"] != shape or row["arm"] not in eligible or row["score"] is None:
                 continue
+            if row.get("model") in (None, "", "unknown") or row["model"] != models.get(row["arm"]):
+                continue
             similarity = jaccard(tokens, set(row["tokens"]))
             if similarity >= minimum:
-                found.append({"arm": row["arm"], "score": row["score"], "similarity": similarity})
+                item = {"arm": row["arm"], "score": row["score"], "similarity": similarity}
+                if row.get("weight", 1) != 1:
+                    item["weight"] = row["weight"]
+                found.append(item)
         return sorted(found, key=lambda row: row["similarity"], reverse=True)[:k]

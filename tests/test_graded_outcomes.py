@@ -67,7 +67,7 @@ def test_invalid_fix_passes(passes):
 def test_score_supersedes_completed_and_repeated_calls_are_idempotent(monkeypatch, capsys):
     # Arrange
     plan = dispatch(monkeypatch, capsys)
-    command = [*OUTCOME, "--score", "0.7"]
+    command = [*OUTCOME, "--decision", plan["decision_id"], "--score", "0.7"]
 
     # Act
     assert main(command) == main(command) == 0
@@ -75,7 +75,7 @@ def test_score_supersedes_completed_and_repeated_calls_are_idempotent(monkeypatc
     # Assert
     router = Router()
     assert router.observed_counts(SHAPE, TIER)[ARM] == pytest.approx((0.7, 0.3))
-    assert router.storage.counts(f"{cell_name(SHAPE, TIER)}:completed") == {ARM: 1}
+    assert router.storage.counts(f"{cell_name(SHAPE, TIER)}:completed") == {router.key(ARM): 1}
     assert Stats().decision(plan["decision_id"])["final_score"] == 0.7
     assert TaskMemory().rows()[0]["score"] == 0.7
 
@@ -112,9 +112,9 @@ def test_settle_uses_id_after_another_dispatch_and_updates_a_previous_grade(monk
     settled = Stats().decision(first["decision_id"])
     untouched = Stats().decision(second["decision_id"])
     assert settled["final_score"] == 0.4 and settled["merged"] is True
-    assert settled["outcome_events"] == ["accepted", "completed", "graded", "verified"]
+    assert settled["outcome_events"] == ["accepted", "completed", "graded", "merged", "verified"]
     assert untouched["final_score"] is None and untouched["outcome_events"] == ["completed"]
-    assert Router().observed_counts(SHAPE, TIER)[ARM] == pytest.approx((0.4, 1.6))
+    assert Router().observed_counts(SHAPE, TIER)[ARM] == pytest.approx((0.4, 0.6))
     assert [r["score"] for r in TaskMemory().rows()] == [0.4, None]
 
 
@@ -164,29 +164,31 @@ def test_declined_dispatch_does_not_count_as_failure(monkeypatch, capsys):
 
 def test_legacy_outcomes_still_skip_already_recorded_events(monkeypatch, capsys):
     # Arrange
-    dispatch(monkeypatch, capsys)
+    plan = dispatch(monkeypatch, capsys)
+    command = [*OUTCOME, "--decision", plan["decision_id"]]
 
     # Act
-    main([*OUTCOME, "--outcome", "verified"])
-    main([*OUTCOME, "--outcome", "accepted"])
-    main([*OUTCOME, "--outcome", "accepted"])
+    main([*command, "--outcome", "verified"])
+    main([*command, "--outcome", "accepted"])
+    main([*command, "--outcome", "accepted"])
 
     # Assert
     counts = JsonStorage()
     cell = cell_name(SHAPE, TIER)
-    assert counts.counts(f"{cell}:completed")[ARM] == 1
-    assert counts.counts(f"{cell}:verified")[ARM] == 1
+    assert counts.counts(f"{cell}:completed")[Router().key(ARM)] == 1
+    assert counts.counts(f"{cell}:verified")[Router().key(ARM)] == 1
     assert Router().observed_counts(SHAPE, TIER)[ARM] == (1, 0)
     assert TaskMemory().rows()[0]["score"] == 1
 
 
 def test_repeated_failure_after_failed_dispatch_does_not_add_trials(monkeypatch, capsys):
     # Arrange
-    dispatch(monkeypatch, capsys, rc=1)
+    plan = dispatch(monkeypatch, capsys, rc=1)
+    command = [*OUTCOME, "--decision", plan["decision_id"]]
 
     # Act
-    main([*OUTCOME, "--outcome", "failed"])
-    main([*OUTCOME, "--outcome", "failed"])
+    main([*command, "--outcome", "failed"])
+    main([*command, "--outcome", "failed"])
 
     # Assert
     assert Router().observed_counts(SHAPE, TIER)[ARM] == (0, 1)
@@ -229,7 +231,7 @@ def test_unknown_id_or_mismatched_identity_cannot_modify_a_decision(monkeypatch,
     assert Stats().decision(plan["decision_id"])["final_score"] is None
 
 
-def test_old_log_row_can_be_graded_without_changing_newer_decision(monkeypatch, capsys):
+def test_idless_grade_leaves_pre_id_and_newer_decisions_untouched(monkeypatch, capsys):
     # Arrange
     router = Router()
     router.observe(SHAPE, TIER, ARM, [ARM])
@@ -245,7 +247,8 @@ def test_old_log_row_can_be_graded_without_changing_newer_decision(monkeypatch, 
 
     # Assert
     rows = stats.decisions()
-    assert rows[0]["decision_id"] and rows[0]["final_score"] == 0.7
+    assert rows[0] == old
+    assert rows[2]["decision_id"] and rows[2]["final_score"] == 0.7
     assert rows[1]["final_score"] is None
     assert Router().observed_counts(SHAPE, TIER)[ARM] == pytest.approx((0.7, 0.3))
 
@@ -266,7 +269,7 @@ def test_auto_completion_preserves_feedback_received_while_dispatch_runs(monkeyp
 
     # Assert
     assert Router().observed_counts(SHAPE, TIER)[ARM] == pytest.approx((0.7, 0.3))
-    assert JsonStorage().counts(f"{cell_name(SHAPE, TIER)}:completed")[ARM] == 1
+    assert JsonStorage().counts(f"{cell_name(SHAPE, TIER)}:completed")[Router().key(ARM)] == 1
     first, second = Stats().decisions()
     assert first["final_score"] == 0.7 and first["wall_clock_s"] is not None
     assert second["outcome_events"] == [] and second["wall_clock_s"] is None

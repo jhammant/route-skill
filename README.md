@@ -491,6 +491,14 @@ quota, an arm with `ok` headroom still goes before one with `low`, and
 `critical` headroom still removes an arm. With no weekly data the order is
 unchanged.
 
+The rank comes from the model's name (Fable 3; Opus and Codex 2; Sonnet and
+Kimi 1) unless the arm sets `rank` (0 to 3) in `pools.toml`. Set it when a model
+has caught up with or passed what its name suggests: a new Codex model as strong
+as Fable, a new vendor, a local model that has improved. For example,
+`rank = 3` on the `codex` arm makes it a peer of Fable, and then the weekly pace
+decides which of the two plans, builds and reviews. A rank outside 0 to 3 is an
+error.
+
 So use /ultra for builds and `/ultra --research` for research rather than the
 built-in ultracode: its workflow agents always bill the session's own account,
 while ultra spends the second account first.

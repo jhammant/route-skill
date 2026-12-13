@@ -30,7 +30,9 @@ def pinned(arms: list[str], role: str) -> list[str]:
 
 
 def model_rank(pool: Pool) -> int:
-    """Pinned tier words outrank arm defaults; substrings are not model tiers."""
+    """An explicit pools.toml rank wins; otherwise pinned tier words outrank arm defaults."""
+    if pool.rank is not None:
+        return pool.rank
     name, model = pool.name.lower(), pool.model.name.lower()
     words = set(re.findall(r"[a-z0-9]+", model))
     if "fable" in words:

@@ -144,6 +144,10 @@ class Pool:
     claude_cli: bool = False
     #: Override inferred provider lineage when a custom arm needs independent review.
     family: str = ""
+    #: /ultra's model tier for this arm (3 = the strongest models, 2 = strong, 1 = mechanical, 0 = weak).
+    #: Set it in pools.toml when a model's name says nothing about its standing (a new release, a new
+    #: vendor, a local model that has caught up). None: ultra infers the tier from the model's name.
+    rank: int | None = None
 
     def __post_init__(self) -> None:
         if self.endpoint:
@@ -188,6 +192,16 @@ def pool_family(pool: Pool) -> str:
     if name == "free":
         return "free"
     return "other"
+
+
+def _rank(name: str, spec: dict) -> int | None:
+    """An explicit ultra tier from pools.toml, or None to infer it from the model name."""
+    if "rank" not in spec:
+        return None
+    rank = spec["rank"]
+    if isinstance(rank, bool) or not isinstance(rank, int) or not 0 <= rank <= 3:
+        raise ValueError(f"pools.toml: {name} rank must be a whole number from 0 to 3, got {rank!r}")
+    return rank
 
 
 def _default_pools() -> dict[str, Pool]:
@@ -325,6 +339,7 @@ def load_pools(path: str | Path | None = None) -> dict[str, Pool]:
             prior_like=str(spec.get("prior_like", "")),
             claude_cli=bool(spec.get("claude_cli", False)),
             family=str(spec.get("family", "")),
+            rank=_rank(name, spec),
         )
         if pools[name].prior_like and pools[name].prior_like == name:
             raise ValueError(f"pools.toml: {name} cannot take its priors from itself")

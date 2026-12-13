@@ -152,3 +152,25 @@ def test_untracked_arm_has_no_adjustment(ultra_pools, arm):
 
     assert quota_keys(arm, ultra_pools) == []
     assert result == 0.0
+
+
+def test_a_configured_rank_puts_codex_level_with_fable_and_pace_decides(ultra_pools):
+    """pools.toml `rank = 3` on codex (GPT-6.3 Astra) makes it a peer of Fable; the week with room goes first."""
+    pools = dict(ultra_pools)
+    pools["codex"] = replace(pools["codex"], rank=3)
+    quota = snapshot({"claude-work:Fable": PRESSURE, "codex": SURPLUS})
+
+    planner = pick("planner", pools, quota)
+    result = candidates(pools, quota)
+
+    assert planner == "codex"
+    assert result[:2] == ["codex", "claude-work-fable"]
+
+
+def test_a_configured_rank_never_buys_a_weaker_model_with_spare_quota(ultra_pools):
+    """Without a rank, codex stays below Fable however much of its week is unused."""
+    quota = snapshot({"claude-work:Fable": PRESSURE, "codex": SURPLUS})
+
+    planner = pick("planner", ultra_pools, quota)
+
+    assert planner == "claude-work-fable"

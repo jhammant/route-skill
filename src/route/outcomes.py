@@ -82,10 +82,10 @@ def settle(router: Router, stats: Stats, decision_id: str, outcome: str, *,
         if row.get("swarm") and row["swarm"] != within_swarm:
             raise ValueError(f"decision {decision_id} was settled as part of swarm {row['swarm']}")
         if row.get("swarm"):
-            if row.get("status") in ("capped", "infrastructure"):
+            if row.get("status") in ("capped", "infrastructure", "no-change"):
                 raise ValueError(f"decision {decision_id} had no quality observation")
-            if row.get("trial_weight"):
-                share = row["trial_weight"]
+            # Ultra stores a share before review without creating a trial.
+            share = row.get("trial_weight") or row.get("swarm_share") or share
         shape, tier, arm = row["shape"], row["tier"], row["chosen"]
         already = set(row.get("outcome_events", []))
         if automatic and row.get("status") not in ("pending", "expired"):

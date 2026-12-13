@@ -88,6 +88,7 @@ class FakeCommands:
         self.calls = []
         self.group = False
         self.agent_rc = {}
+        self.no_change = set()
         self.timeout_units = set()
         self.commit_failure = False
         self.fail_redeem = False
@@ -130,7 +131,8 @@ class FakeCommands:
             self.max_active = max(self.max_active, self.total_active)
         try:
             time.sleep(0.02)
-            (cwd / "result.txt").write_text(identity)
+            if identity not in self.no_change:
+                (cwd / "result.txt").write_text(identity)
             if identity in self.timeout_units:
                 raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
             kwargs["stdout"].write("fake agent finished\n")
@@ -412,6 +414,62 @@ def test_batch_excluded_from_active_channel(repo, tmp_path, offline):
     assert "Peers:" not in (directory / "briefs/code.md").read_text()
 
 
+@pytest.mark.parametrize("with_peer", [False, True])
+def test_no_change_is_reported_but_excluded_from_the_trial(repo, tmp_path, offline, capsys, with_peer):
+    # Arrange
+    fake, _ = offline
+    fake.no_change.add("noop")
+    units = [dict(unit("noop"), check="test -f README.md")]
+    if with_peer:
+        units.append(unit("peer"))
+    path = manifest_file(repo, tmp_path, units)
+
+    # Act
+    code = run(path, "--pool", "codex", "--no-amail")
+
+    # Assert
+    result, _ = summary()
+    row = result["units"][0]
+    status, _ = live_status()
+    assert code == 0 and status["state"] == "done"
+    assert row["state"] == status["units"][0]["state"] == "no-change"
+    assert not row["accepted"] and not row["committed"]
+    output = capsys.readouterr().out
+    assert "noop finishes on codex: no-change" in output and "previous_attempt" not in row
+    decision = Stats().decision(row["decision_id"])
+    assert decision["status"] == "no-change" and decision["outcome_events"] == ["no-change"]
+    assert not decision["impression_recorded"] and decision["final_score"] is None
+    assert decision["trial_weight"] == 0
+    assert cli.main(["settle", "--decision", row["decision_id"], "--merged", "--within-swarm",
+                     result["swarm_id"]]) == 2
+    assert TaskMemory().rows()[0]["score"] is None
+    counts = cli._build_router().observed_counts("coding:implement", "moderate")
+    if with_peer:
+        [outcome] = result["outcomes"]
+        assert outcome["total"] == outcome["accepted"] == 1
+        assert counts["codex"] == pytest.approx((1, 0))
+    else:
+        assert result["outcomes"] == [] and not counts
+
+
+@pytest.mark.parametrize(("agent_rc", "check"), [(1, "true"), (0, "false")])
+def test_no_change_cannot_hide_a_worker_or_check_failure(repo, tmp_path, offline, agent_rc, check):
+    # Arrange
+    fake, _ = offline
+    fake.no_change.add("noop")
+    fake.agent_rc["noop"] = agent_rc
+    path = manifest_file(repo, tmp_path, [dict(unit("noop"), check=check)])
+
+    # Act
+    code = run(path, "--pool", "codex", "--no-amail")
+
+    # Assert
+    result, _ = summary()
+    [row] = result["units"]
+    assert code == 1 and row["state"] == "failed" and not row["committed"]
+    assert not row["accepted"] and Stats().decision(row["decision_id"])["final_score"] == 0
+
+
 def test_outcome_is_one_weighted_trial_and_cannot_be_resettled(repo, tmp_path, offline, capsys):
     # Arrange
     path = manifest_file(repo, tmp_path, [unit("one"), unit("two"), {**unit("three"), "check": "exit 1"}])
@@ -653,17 +711,22 @@ def test_swarm_keeps_pin_markers_on_reuse(repo, tmp_path, offline, capsys, monke
     assert [row["why"] for row in Stats().decisions()] == [f"veto:user-pin+pin-over-private-cue{extra}"] * 2
 
 
-def test_nonzero_agent_exit_cannot_earn_credit_for_a_passing_check(repo, tmp_path, offline):
+@pytest.mark.parametrize("exit_code", [1, 7])
+def test_passing_check_cannot_clear_nonzero_agent_exit(repo, tmp_path, offline, exit_code):
     # Arrange
     fake, _ = offline
-    fake.agent_rc["one"] = 7
+    fake.agent_rc["one"] = exit_code
     path = manifest_file(repo, tmp_path, [unit("one", pool="codex")])
     # Act
-    assert run(path, "--no-amail") == 1
+    code = run(path, "--no-amail")
     result, _ = summary()
     # Assert
-    assert result["units"][0]["agent_rc"] == 7
-    assert result["units"][0]["accepted"] is False
+    [row] = result["units"]
+    assert code == 1 and row["agent_rc"] == exit_code
+    assert row["committed"] and not row["accepted"]
+    assert result["outcomes"][0]["fraction"] == 0
+    assert Stats().decision(row["decision_id"])["outcome_events"] == ["failed"]
+    assert TaskMemory().rows()[0]["score"] == 0
 
 
 def test_agent_timeout_still_checks_but_cannot_be_accepted(repo, tmp_path, offline):
@@ -719,18 +782,19 @@ def test_rerunning_one_manifest_in_one_repo_gets_fresh_branches(repo, tmp_path, 
     assert sorted(branches) == ["swarm/parser-rewrite-20261017010000/one", "swarm/parser-rewrite-20261017010001/one"]
 
 
-def test_dirty_source_warning_and_commit_failure_preserve_result(repo, tmp_path, offline, capsys):
+def test_dirty_source_warning_and_commit_failure_reject_result(repo, tmp_path, offline, capsys):
     # Arrange
     fake, _ = offline
     fake.commit_failure = True
     (repo / "uncommitted.txt").write_text("not in the base commit")
     path = manifest_file(repo, tmp_path, [unit("one", pool="codex")])
     # Act
-    assert run(path, "--no-amail") == 0
+    code = run(path, "--no-amail")
     result, directory = summary()
     # Assert
+    assert code == 1 and result["outcomes"][0]["fraction"] == 0
     assert "NOT included in the worktrees" in capsys.readouterr().err
-    assert result["units"][0]["accepted"] and not result["units"][0]["committed"]
+    assert not result["units"][0]["accepted"] and not result["units"][0]["committed"]
     assert "git commit failed" in result["units"][0]["commit_error"]
     assert not (directory / "wt/one/uncommitted.txt").exists()
 
@@ -900,6 +964,60 @@ def test_plan_only_live_quota_does_not_cache_or_seed(repo, tmp_path, offline, mo
     path = manifest_file(repo, tmp_path, [unit("one"), unit("two")])
     assert cli.main_auto(["swarm", str(path), "--host", "codex", "--plan-only"]) == 0
     assert not state_dir().exists()
+
+
+def test_unpinned_no_change_skips_escalation(repo, tmp_path, offline, monkeypatch):
+    # Arrange
+    fake, _ = offline
+    fake.no_change.add("one")
+    monkeypatch.setattr(cli, "_stronger", lambda *args: pytest.fail("no-change tried to escalate"))
+    path = manifest_file(repo, tmp_path, [dict(unit("one"), check="test -f README.md")])
+
+    # Act
+    code = run(path, "--no-amail")
+
+    # Assert
+    assert code == 0 and len(fake.agents) == 1
+    [decision] = Stats().decisions()
+    assert decision["status"] == "no-change" and not decision["escalations"]
+
+
+@pytest.mark.parametrize("retry_changes", [False, True])
+def test_retry_only_earns_credit_for_its_own_commit(repo, tmp_path, offline, monkeypatch, retry_changes):
+    # Arrange a first attempt that commits work but exits 1.
+    fake, _ = offline
+    original_plan = cli.plan_task
+    dispatch = cli._dispatch
+
+    def start_on_kimi(*args, **kwargs):
+        plan, ctx = original_plan(*args, **kwargs)
+        plan["chosen"] = "kimi"
+        return plan, ctx
+
+    def run_attempt(*args, **kwargs):
+        first = kwargs["target"] == "kimi"
+        fake.agent_rc["one"] = 1 if first else 0
+        if not first and retry_changes:
+            (kwargs["cwd"] / "repair.txt").write_text("fixed")
+        return dispatch(*args, **kwargs)
+
+    monkeypatch.setattr(cli, "plan_task", start_on_kimi)
+    monkeypatch.setattr(cli, "_dispatch", run_attempt)
+    path = manifest_file(repo, tmp_path, [unit("one")])
+
+    # Act
+    code = run(path, "--no-amail")
+
+    # Assert
+    result, _ = summary()
+    [row] = result["units"]
+    first, retry = Stats().decisions()
+    assert code == 0 and row["previous_attempt"]["committed"] and first["final_score"] == 0
+    assert retry["parent_id"] == first["decision_id"]
+    assert row["accepted"] == row["committed"] == retry_changes
+    assert row["state"] == ("accepted" if retry_changes else "no-change")
+    assert retry["final_score"] == (1 if retry_changes else None)
+    assert retry["trial_weight"] == int(retry_changes)
 
 
 def test_failed_unit_retries_once_on_stronger_eligible_arm(repo, tmp_path, offline, monkeypatch):

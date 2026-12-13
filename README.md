@@ -360,27 +360,37 @@ route ultra "Add rate limiting to src/api/, stdlib only. Goal check: pytest -q t
    quota: Fable, Opus, the second Claude account, Codex, and your own account
    when it has headroom. Sonnet and Kimi join only with `--allow-lower-models`,
    and only when nothing better has quota.
-3. A model from a different family reviews each non-trivial accepted unit. A
-   finding counts only when its repro command shows the bug, and each unit
-   gets at most two fix passes. Up to `--max-parallel` units (default 6) move
-   through review and fixes concurrently; a unit can start fixing as soon as
-   its own review finishes. Failed build checks go straight to fixing in the
-   same pool of jobs. Agent dispatches also respect each arm's `parallel_limit`.
-4. Accepted branches merge onto `ultra/<run-id>` (build artefacts are never
+   If the worker and check both succeed but the branch is still at the base
+   commit, Ultra reports `no-change`. This also applies to a replacement
+   worker after a usage cap. There is nothing to review or merge, and the
+   result leaves the model's score unchanged.
+3. Another model reviews each non-trivial unit, preferably from a different
+   family. If no reviewer can return a valid review, the unit stays out of
+   the merge. A failed unit check or a bug Ultra can reproduce triggers a fix.
+   Each unit gets up to two fix passes in total. Once the check and the
+   commands that exposed the bugs all pass, a reviewer checks the repaired
+   code again, even for a small change. Up to
+   `--max-parallel` units (default 6) can go through this process at once,
+   subject to each arm's `parallel_limit`.
+4. Cleared branches merge onto `ultra/<run-id>` (build artefacts are never
    staged; a real conflict gets the integrator one pass) and the goal check
    runs there. Merges follow plan order regardless of when reviews finish.
-5. Outcomes are settled for the router, and `summary.md` names the branch, the
-   units that passed, the bugs the reviews confirmed, the quota spent per pool
-   and the merge command.
+5. The router awards credit to merged units only after the goal check passes.
+   If the final check fails or cannot run, every unit gets zero credit, even
+   if its branch merged. `summary.md` lists the branch, unit results, confirmed
+   bugs and quota spent per pool. It includes a merge command when there are
+   changes to take.
 
 It never merges into your base branch or main, and never pushes. Checks run
 without a shell, and only test runners are allowed in them. `--plan-only`
 shows the plan, `--context digest` hands the workers this conversation, and
 `route ultra status` and `route ultra cancel <run-id>` watch and stop a run.
-Each run's state lives in `ROUTE_STATE_DIR/ultra/<run-id>/`. Exit 0 means every
-unit merged and the goal check passed, 1 that a unit was not merged or the goal
-check failed, and 2 that it could not plan or no usable model had quota. `ultra` is the same command. Pin planning and building to chosen pools with `--pool ARM`
-(repeatable, e.g. `--pool claude-work`); reviews still go to another model family. For
+Each run's state lives in `ROUTE_STATE_DIR/ultra/<run-id>/`. Exit 0 means the
+goal check passed and every unit merged or reported `no-change`. Exit 1 means
+a unit failed, was held or conflicted, or the goal check failed. Exit 2 means
+Ultra could not plan or no usable model had quota. `ultra` is the same command.
+Pin planning and building to chosen pools with `--pool ARM`
+(repeatable, e.g. `--pool claude-work`). Reviewers can use other eligible pools. For
 `/ultra` in Claude Code, link the skill:
 `ln -s "$PWD/skill-ultra" "$HOME/.claude/skills/ultra"`.
 
@@ -568,9 +578,10 @@ route ultra --team [LAYOUT] "<question>" [--url URL ...] [--repo PATH]
    team's main arm, so one model's blind spots don't become the team's.
 3. Findings are merged into claims across analysts: the same point from two
    analysts becomes one claim with both as supporters and every source kept.
-4. Cross-examination: verifiers from a different family from the claim's author
-   try to refute each claim. A strict majority upholds or refutes it; a tie or
-   an "uncertain" majority leaves it contested.
+4. Verifiers try to refute each claim. For a single vote, the team prefers
+   a different model family from the author's. A three-vote panel uses at least
+   two eligible families whenever quota allows. A strict majority upholds or
+   refutes the claim. A tie or an "uncertain" majority leaves it contested.
 5. Critic rounds look for angles the team missed and add them.
 6. A synthesizer writes one report, shaped by the layout (a scorecard, a GO or
    NO-GO, a memo). After it come `## Contested` (both sides of each), `## Refuted`,
@@ -652,6 +663,14 @@ the week: quota about to expire unused is exactly what a team should spend.
 `--thorough` forces full and `--lean` forces lean; `--team-size N` and
 `--rounds N` (0 skips the critic) override those numbers. Claims past the cap
 are listed under `## Not cross-examined`.
+
+On a three-vote panel with only Claude and Codex available, a Claude claim
+gets two Codex votes and one Claude vote. The panel prefers a different
+Claude arm from the author. If the author has to vote, the vote is marked `self`.
+Two Claude accounts still count as one family. If only one family can vote,
+including after a quota limit forces a switch, `summary.md` flags the affected
+claims and `verdicts.json` records `reduced-independence`. Each vote lists
+the family used and its relationship to the author.
 
 **`--fix`** works only with a layout whose `fix = true` and a `--repo` that is
 a git work tree. The synthesizer writes a build goal and a goal check covering
@@ -896,11 +915,12 @@ State lives under `ROUTE_STATE_DIR/swarms/<slug>-<UTC timestamp>/` (normally
 `~/.local/state/route/swarms/`): briefs, logs, private credentials, MCP configs,
 worktrees and `summary.json`. Branches are `swarm/<swarm-id>/<unit-id>`, so rerunning a manifest never collides. Dirty source
 changes are **not** in the worktrees; the command warns before dispatch. Each
-unit's check runs after its agent exits, including a nonzero exit. Acceptance
-requires both a successful exit and a passing check. Timeouts set `agent_rc=124`
-and contribute no quality evidence.
-Remaining edits are committed in that unit's worktree. Commit failures appear
-in the summary; worktrees remain for review and are not automatically merged.
+unit's check runs even after a worker error. Acceptance requires a result
+commit and zero exits from both the worker and the check. The swarm commits
+remaining edits in the unit's worktree. A failed commit blocks acceptance
+and appears in the summary. If both exits are zero and the branch is still
+at the base commit, the status and summary show `no-change`. A timeout sets
+`agent_rc=124`. Worktrees remain available for review.
 
 **Watching a swarm:** `status.json` in each swarm directory follows the
 `route-swarm-status/1` contract. It is updated atomically with owner-only
@@ -910,12 +930,17 @@ lists the last 24 hours, newest first; add `--all` for older runs or `--json`
 for raw status records. The text view marks a running swarm with a dead
 coordinator PID as `stopped?`. atc shows swarms live from this file.
 
-Units sharing a shape, tier, arm and model share one trial. The reward is
-the fraction accepted. Route grades the units and their task memory together.
-Do not settle them individually. An unpinned failed unit can retry once in
-the same worktree on the next stronger eligible arm. The summary preserves
-the first attempt under `previous_attempt`. The command exits 0 when every
-dispatched unit finishes accepted, otherwise 1. The host handles held units.
+Attempts sharing a shape, tier, arm and model share one trial equally. The
+reward is the fraction accepted. Usage caps, infrastructure problems such
+as timeouts, and `no-change` results count toward neither successes nor
+failures. Ultra waits for the final goal check before grading the build.
+Route updates each decision and its task memory together.
+
+An unpinned failed unit can retry once in the same worktree on the next
+stronger eligible arm. The summary keeps the first attempt under
+`previous_attempt`. A `no-change` unit skips retries. The command exits 0
+when every dispatched unit finishes accepted or `no-change`, otherwise 1.
+The host handles held units.
 
 Ordinary task plans now include `swarm`: independent-unit cues, an estimated
 unit count and the selected pool's concurrency cap. When `suggested` is true,

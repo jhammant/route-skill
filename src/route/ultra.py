@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import contextlib
 import io
-from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
@@ -33,8 +32,8 @@ from .eligibility import check_pin, gate_keys, is_remote
 from .pools import Pool, pool_family, pools_for_host
 from .sensitive import detect_sensitive
 from .storage import atomic_write, state_dir
-from .swarm_dispatch import (is_artefact, render_brief, run_swarm_manifest, signal_tree, stage_argv,
-                             swarm_dir)
+from .swarm_dispatch import (has_result_commit, is_artefact, render_brief, run_swarm_manifest, signal_tree,
+                             stage_argv, swarm_dir, ungraded_outcome, worker_state)
 from .swarm_status import utc_now
 from .ultra_plan import Plan, PlanError, lint_plan, merge_overlaps, parse_plan, planner_prompt, to_manifest
 from .ultra_review import (Finding, confirm, fix_prompt, merge_prompt, needs_review, parse_review, resolved,
@@ -401,9 +400,10 @@ def out_of_scope(changed: list[str], touches: list[str], allowed: list[str] = ()
 def _record_scope(run: Run, unit: dict, row: dict, base_sha: str) -> list[str]:
     """Record what a unit changed outside its planned touches; informative, never a failure."""
     with run.lock:
-        review = run.progress["units"].get(unit["id"], {}).get("review") or {}
+        state = run.progress["units"].get(unit["id"], {})
+        reviews = [*state.get("prior_reviews", []), state.get("review") or {}]
     strayed = out_of_scope(_changed_paths(Path(row["worktree"]), base_sha), unit.get("touches", []),
-                           list(review.get("carried_tests", [])))
+                           [path for review in reviews for path in review.get("carried_tests", [])])
     run.unit(unit["id"], out_of_scope=strayed)
     return strayed
 
@@ -579,7 +579,7 @@ def _carry_review_tests(review_wt: Path, unit_wt: Path, unit_id: str, *, branch:
             _git(unit_wt, "reset", "-q", "--", *carried)
             for rel in carried:
                 (unit_wt / rel).unlink(missing_ok=True)
-            return []
+            raise
     return carried
 
 
@@ -596,64 +596,66 @@ def _another_reviewer(tried: list[str], author: str, pools: dict[str, Pool], quo
 
 def _review_unit(run: Run, unit: dict, row: dict, pools: dict[str, Pool], quota: dict, host: str,
                  allow_lower: bool, repo: Path, base_sha: str) -> list[Finding] | None:
-    """Review one accepted unit; the findings its repros confirmed, or None when no reviewer delivered.
+    """Review the current branch tip. Return confirmed findings, or None if no reviewer delivered.
 
     None is a failed review, recorded as such on the unit: a crashed, timed-out
     or incoherent reviewer has not cleared anything. One other reviewer gets a
     try first, when there is one.
     """
     unit_id, worktree = unit["id"], Path(row["worktree"])
+    with run.lock:
+        state = run.progress["units"].get(unit_id, {})
+        fixers = state.get("fixers", [])
+        prior = list(state.get("prior_reviews", []))
+        if state.get("review"):
+            prior.append(state["review"])
+    author = fixers[-1] if fixers else row["arm"]
+    log_stem = f"review-{unit_id}" + (f"-fix-{len(fixers)}" if fixers else "")
     diff = unit_diff(worktree, base_sha)
-    if not needs_review(unit, diff):
+    if not fixers and not needs_review(unit, diff):
         run.unit(unit_id, review={"skipped": "trivial change"})
         return []
-    reviewer = pick("reviewer", pools, quota, host=host, author_arm=row["arm"], allow_lower=allow_lower)
-    if reviewer is None:
-        run.unit(unit_id, review={"skipped": "no reviewer with quota"})
-        return []
+    reviewer = pick("reviewer", pools, quota, host=host, author_arm=author, allow_lower=allow_lower)
     tried: list[str] = []
     failures: list[str] = []
 
     def another() -> str | None:
-        return _another_reviewer(tried, row["arm"], pools, quota, host, allow_lower)
+        return _another_reviewer(tried, author, pools, quota, host, allow_lower)
 
     while reviewer is not None:
         tried.append(reviewer)
-        run.step("reviewing", f"{unit_id} by {reviewer} ({review_independence(row['arm'], reviewer, pools)})")
+        run.step("reviewing", f"{unit_id} by {reviewer} ({review_independence(author, reviewer, pools)})")
         try:
             with _throwaway(repo, run.dir / "review" / unit_id, row["branch"]) as review_wt:
                 # A reviewer at a usage cap has reviewed nothing: the review moves to the next
                 # arm (another family first) and that is not one of the two tries.
                 answered, rc, text = _dispatch_role(
                     run, "reviewer", f"reviewing {unit_id}", reviewer, pools, quota, host, review_prompt(unit, diff),
-                    review_wt, f"review-{unit_id}-{len(tried)}.log", REVIEW_TIMEOUT, another)
-                carried = ([] if answered is None else
-                           _carry_review_tests(review_wt, worktree, unit_id, branch=row.get("branch")))
-            if answered is None:
-                tried.pop()
-                break
-            reviewer = tried[-1] = answered
-            independence = review_independence(row["arm"], reviewer, pools)
-            findings = parse_review(rc, text)
-        except (RuntimeError, ValueError) as exc:
+                    review_wt, f"{log_stem}-{len(tried)}.log", REVIEW_TIMEOUT, another)
+                if answered is None:
+                    failures.append("no reviewer with quota (usage caps)")
+                    break
+                reviewer = tried[-1] = answered
+                independence = review_independence(author, reviewer, pools)
+                findings = parse_review(rc, text)
+                carried = _carry_review_tests(review_wt, worktree, unit_id, branch=row.get("branch"))
+        except (OSError, RuntimeError, ValueError) as exc:
             failures.append(f"{reviewer}: {exc}")
             run.note(f"review of {unit_id} by {reviewer} failed: {exc}")
-            reviewer = (_another_reviewer(tried, row["arm"], pools, quota, host, allow_lower)
-                        if len(tried) < 2 else None)
+            reviewer = another() if len(tried) < 2 else None
             continue
         confirmed, advisory = confirm(findings, worktree, timeout=CHECK_TIMEOUT)
-        run.unit(unit_id, review={
+        run.unit(unit_id, prior_reviews=prior, review={
             "reviewer": reviewer, "independence": independence, "agent_rc": rc, "findings": len(findings),
             "confirmed": [finding.to_dict() for finding in confirmed],
             "advisory": [finding.to_dict() for finding in advisory], "carried_tests": carried,
             "attempts": list(tried), "note": "; ".join(failures)})
         return confirmed
     if not failures:
-        # Every reviewer left was at a usage cap: the same as starting with none that has quota.
-        run.unit(unit_id, review={"skipped": "no reviewer with quota (usage caps)", "attempts": tried})
-        return []
+        failures.append("no reviewer with quota")
     reason = "review failed: " + "; ".join(failures)
-    run.unit(unit_id, state="review failed", reason=reason, review={"attempts": tried, "failed": failures})
+    run.unit(unit_id, state="review failed", reason=reason, prior_reviews=prior,
+             review={"attempts": tried, "failed": failures})
     return None
 
 
@@ -691,7 +693,7 @@ def _check_output(log: str) -> str:
 
 def _fix_unit(run: Run, unit: dict, row: dict, confirmed: list[Finding], pools: dict[str, Pool],
               quota: dict, host: str, allow_lower: bool, base_sha: str = "") -> bool:
-    """Up to MAX_FIX_PASSES rounds of fix, re-check and re-confirm; True when the unit is sound.
+    """Up to MAX_FIX_PASSES rounds of repair, checks and fresh review.
 
     Every finding that was ever confirmed is re-run after every pass, not only
     the ones the fixer was told about: a second fix can undo the first, and a
@@ -712,7 +714,7 @@ def _fix_unit(run: Run, unit: dict, row: dict, confirmed: list[Finding], pools: 
         run.step("fixing", f"{unit_id} pass {pass_no} by {fixer}")
         prompt = fix_prompt(unit, check_output=check_output, confirmed=outstanding, pass_no=pass_no)
         # A fixer at a usage cap fixed nothing: the pass goes to the next fixer, and is still this pass.
-        answered, _, _ = _dispatch_role(
+        answered, rc, _ = _dispatch_role(
             run, "fixer", f"fixing {unit_id}", fixer, pools, quota, host, prompt, worktree,
             f"fix-{unit_id}-{pass_no}.log", FIX_TIMEOUT,
             lambda: _pick_fixer(pass_no, fixers[:-1], author, pools, quota, host, allow_lower))
@@ -734,9 +736,19 @@ def _fix_unit(run: Run, unit: dict, row: dict, confirmed: list[Finding], pools: 
             break
         if base_sha:
             _record_scope(run, unit, row, base_sha)
+        if rc != 0:
+            reason = f"fixer exited {rc}"
+            continue
         if result.rc == 0 and not outstanding:
-            run.unit(unit_id, state="fixed", reason=None, outstanding=[])
-            return True
+            findings = _review_unit(run, unit, row, pools, quota, host, allow_lower,
+                                    Path(run.progress["repo"]), base_sha)
+            if findings is None:
+                return False
+            if not findings:
+                run.unit(unit_id, state="fixed", reason=None, outstanding=[])
+                return True
+            outstanding = findings
+            confirmed = [*confirmed, *findings]
         reason = (f"check exit {result.rc}" if result.rc else "") + (
             ("; " if result.rc else "") + f"{len(outstanding)} confirmed finding(s) remain" if outstanding else "")
     run.unit(unit_id, state="failed", reason=reason or "unresolved after fix passes",
@@ -777,16 +789,17 @@ def _rebuild_unit(run: Run, unit: dict, row: dict, manifest: dict, pools: dict[s
     result = run_checked(unit["check"], worktree, timeout=CHECK_TIMEOUT)
     with log.open("a", encoding="utf-8") as output:
         output.write(f"\nAcceptance check: {unit['check']}\n{result.output}")
-    accepted, reason = result.rc == 0 and rc != 124, None
-    if not accepted:
-        reason = f"check failed (agent exit {rc})"
     try:
-        _commit_if_changed(worktree, f"ultra({unit_id}): {arm} result", branch=row.get("branch"))
-    except CommitError as exc:
-        accepted, reason = False, f"result could not be kept: {exc}"
-    row.update(arm=arm, accepted=accepted, agent_rc=rc, log=str(log), rebuilt_after_cap=capped_arm)
-    run.unit(unit_id, arm=arm, state="accepted" if accepted else "failed", agent_rc=rc, log=str(log), reason=reason,
-             rebuilt_after_cap=capped_arm)
+        committed = _commit_if_changed(worktree, f"ultra({unit_id}): {arm} result", branch=row.get("branch"))
+        committed = committed or has_result_commit(worktree, base_sha)
+    except (CommitError, OSError, subprocess.CalledProcessError) as exc:
+        run.unit(unit_id, state="failed", reason=f"result could not be kept: {exc}", agent_rc=rc, log=str(log))
+        return False
+    state = worker_state(rc, result.rc, committed)
+    reason = f"worker exited {rc}" if rc else "check failed" if result.rc else None
+    row.update(arm=arm, state=state, accepted=state == "accepted", committed=committed,
+               agent_rc=rc, log=str(log), rebuilt_after_cap=capped_arm)
+    run.unit(unit_id, arm=arm, state=state, agent_rc=rc, log=str(log), reason=reason, rebuilt_after_cap=capped_arm)
     _record_scope(run, unit, row, base_sha)
     return True
 
@@ -802,7 +815,8 @@ def _integrate(run: Run, plan: Plan, rows: dict[str, dict], sound: set[str], rep
     main, say) integration stops rather than touch whatever is checked out.
     """
     branch, path = f"ultra/{run.id}", run.dir / "integration"
-    result = {"branch": branch, "worktree": str(path), "merged": [], "goal_check": plan.goal_check,
+    unchanged = [unit.id for unit in plan.units if rows.get(unit.id, {}).get("state") == "no-change"]
+    result = {"branch": branch, "worktree": str(path), "merged": [], "no_change": unchanged, "goal_check": plan.goal_check,
               "goal_check_passed": False, "goal_check_rc": None, "goal_check_output": "", "fix": None}
     with run.lock:
         run.progress["integration"] = result
@@ -832,7 +846,8 @@ def _integrate(run: Run, plan: Plan, rows: dict[str, dict], sound: set[str], rep
             result["merged"].append(unit.id)
         run.unit(unit.id, state="merged")
     with run.lock:
-        result["unmerged"] = [unit.id for unit in plan.units if unit.id not in result["merged"]]
+        result["unmerged"] = [unit.id for unit in plan.units if unit.id not in result["merged"]
+                              and unit.id not in unchanged]
     if result.get("error"):
         run.save()
         return result
@@ -968,35 +983,22 @@ def _merge_unit(run: Run, unit: dict, unit_branch: str, path: Path, branch: str,
 
 
 def _settle(run: Run, rows: dict[str, dict]) -> None:
-    """Grade each unit's decision for the router: merged with N fix passes, or abandoned.
+    """Only a merged unit whose integration passed the goal check can earn credit.
 
-    The swarm recorded the units sharing an arm and cell as one trial, so each
-    unit's grade carries 1/n of that trial's weight; otherwise abandoning two
-    units would take back two rewards where one was given.
+    The swarm fixed each attempt's share before review. Settlement reads it
+    under lock from the decision, including the original model identity.
     """
-    stats = cli.Stats()
-    cells: dict[str, tuple] = {}
-    # A unit whose routed arm hit a usage cap was built by another arm (or not at all): the
-    # swarm recorded no trial for it, and grading the decision would credit or blame the wrong arm.
-    capped = {unit_id for unit_id, row in rows.items() if row.get("capped")}
-    with run.lock:
-        for unit_id in capped:
-            run.progress["units"][unit_id].update(settled=False, settle_note="routed arm hit a usage cap; not graded")
-    rows = {unit_id: row for unit_id, row in rows.items() if unit_id not in capped}
-    for unit_id, row in rows.items():
-        try:
-            decision = stats.decision(row["decision_id"])
-        except ValueError:
-            decision = {}
-        cells[unit_id] = (decision.get("shape", row.get("shape")), decision.get("tier", row.get("tier")),
-                          decision.get("chosen", row.get("arm")))
-    shares = {cell: 1 / count for cell, count in Counter(cells.values()).items()}
+    goal_passed = run.progress.get("integration", {}).get("goal_check_passed", False)
     for unit_id, row in rows.items():
         state = run.progress["units"][unit_id]
-        merged = state["state"] == "merged"
+        neutral = ungraded_outcome(row)
+        if neutral:
+            with run.lock:
+                state.update(settled=False, settle_note=f"{neutral}; not graded")
+            continue
+        accepted = state["state"] == "merged" and goal_passed
         argv = ["settle", "--decision", row["decision_id"], "--fix-passes", str(state.get("fix_passes", 0)),
-                "--merged" if merged else "--abandoned", "--within-swarm", run.id,
-                "--weight", repr(shares[cells[unit_id]])]
+                "--merged" if accepted else "--abandoned", "--within-swarm", run.id]
         with contextlib.redirect_stdout(io.StringIO()):
             try:
                 rc = cli.main(argv)
@@ -1015,11 +1017,15 @@ def _summary(run: Run, goal: str, plan: Plan | None, arms: dict[str, str], integ
     units = []
     for unit_id, state in run.progress["units"].items():
         review = state.get("review") or {}
+        reviews = [*state.get("prior_reviews", []), review]
+        # A repeated finding can move to advisory once its repro passes.
+        confirmed = {(f["title"], f["repro"]) for item in reviews for f in item.get("confirmed", [])}
+        advisory = {(f["title"], f["repro"]) for item in reviews for f in item.get("advisory", [])}
         units.append({
             "id": unit_id, "arm": state.get("arm"), "tier": state.get("tier"), "state": state["state"],
             "reviewer": review.get("reviewer"), "independence": review.get("independence"),
-            "confirmed_findings": len(review.get("confirmed", [])),
-            "advisory_findings": len(review.get("advisory", [])),
+            "confirmed_findings": len(confirmed),
+            "advisory_findings": len(advisory - confirmed),
             "fix_passes": state.get("fix_passes", 0), "reason": state.get("reason"),
             "branch": state.get("branch"), "settled": state.get("settled"),
             "out_of_scope": list(state.get("out_of_scope") or []),
@@ -1036,7 +1042,8 @@ def _summary(run: Run, goal: str, plan: Plan | None, arms: dict[str, str], integ
         "planner": run.progress.get("planner"), "context": run.progress.get("context"),
         "plan": plan.to_dict() if plan else None, "plan_problems": run.progress.get("plan_problems", []),
         "units": units, "held": run.progress.get("held", []), "integration": integration, "quota": quota,
-        "merge_command": f"git merge --no-ff {integration['branch']}" if integration.get("branch") else None,
+        "merge_command": (f"git merge --no-ff {integration['branch']}" if integration.get("branch")
+                          and (integration.get("merged") or integration.get("fix")) else None),
         "run_dir": str(run.dir), "notes": run.progress.get("notes", []),
         "quota_events": run.progress.get("quota_events", []),
         "quota_standing": run.progress.get("quota_standing", []),
@@ -1056,7 +1063,11 @@ def goal_check_verdict(integration: dict, planned: int) -> str:
         return "not run"
     verdict = ("passed" if integration.get("goal_check_passed")
                else f"FAILED (exit {integration.get('goal_check_rc')})")
-    verdict += f" on {len(merged)} of {planned} units"
+    unchanged = integration.get("no_change") or []
+    if unchanged:
+        verdict += f" with {len(merged)} merged and {len(unchanged)} no-change ({', '.join(unchanged)})"
+    else:
+        verdict += f" on {len(merged)} of {planned} units"
     if unmerged:
         verdict += f" ({len(unmerged)} not merged: {', '.join(unmerged)})"
     return verdict
@@ -1080,10 +1091,16 @@ def _summary_md(summary: dict) -> str:
                   + (f"; integration fix pass by {integration['fix']['arm']}" if integration.get("fix") else "")]
         if integration.get("error"):
             lines.append(f"Integration error: {integration['error']}")
-        lines.append("Result: " + (
-            f"complete: all {planned} units merged and the goal check passed" if passed and not unmerged else
-            f"INCOMPLETE: {len(unmerged)} of {planned} units not merged; the goal check only covers the rest"
-            if unmerged else "the goal check failed on the integration branch"))
+        if unmerged:
+            lines.append(f"Result: INCOMPLETE: {len(unmerged)} of {planned} units not merged; "
+                         "the goal check only covers the rest")
+        elif passed:
+            counts = f"all {planned} units merged"
+            if integration.get("no_change"):
+                counts = f"{len(integration['merged'])} merged, {len(integration['no_change'])} no-change"
+            lines.append(f"Result: complete: {counts} and the goal check passed")
+        else:
+            lines.append("Result: the goal check failed on the integration branch")
     if summary["plan_problems"]:
         lines += ["", "Plan problems: " + "; ".join(summary["plan_problems"])]
     lines += quota_section(summary)
@@ -1133,8 +1150,8 @@ def run_ultra(goal: str, *, repo: str | Path = ".", base: str = "HEAD", context:
               plan_only: bool = False, allow_lower: bool = False, json_out: bool = False,
               host: str = "claude", pin: tuple[str, ...] | list[str] = (),
               private: bool = False, sensitive: bool = False, needs_context: bool = False) -> int:
-    """One whole run; exit 0 when the goal check passed on the integration branch with
-    every unit merged, 1 when anything failed, 2 when it could not plan or nothing was usable."""
+    """Exit 0 when the goal passes and every unit merged or needed no change,
+    1 when anything failed, 2 when it could not plan or nothing was usable."""
     goal = goal.strip()
     if not goal:
         print("route ultra: empty goal", file=sys.stderr)
@@ -1266,7 +1283,8 @@ def _execute(run: Run, goal: str, repo: Path, base: str, base_sha: str, context:
     atomic_write(run.dir / "manifest.json", json.dumps(manifest, indent=2) + "\n")
     run.step("running", f"swarm {run.id}: {len(arms)} unit(s), up to {max_parallel} in parallel")
     try:
-        swarm = run_swarm_manifest(manifest, host=host, max_parallel=max_parallel, check_timeout=CHECK_TIMEOUT)
+        swarm = run_swarm_manifest(manifest, host=host, max_parallel=max_parallel, check_timeout=CHECK_TIMEOUT,
+                                   defer_acceptance=True)
     except RuntimeError as exc:
         return _give_up(run, f"swarm did not run: {exc}", json_out, usage_before, plan)
     with run.lock:
@@ -1277,10 +1295,11 @@ def _execute(run: Run, goal: str, repo: Path, base: str, base_sha: str, context:
             run.progress["held"].append(row)
         run.unit(row["id"], state="held", reason=row["reason"])
     for unit_id, row in rows.items():
-        reason = None if row["accepted"] else (
+        state = row.get("state", "accepted" if row["accepted"] else "failed")
+        reason = None if state != "failed" else (
             caps.describe({**row["capped"], "arm": row["arm"]}) if row.get("capped")
-            else f"check failed (agent exit {row['agent_rc']})")
-        run.unit(unit_id, state="accepted" if row["accepted"] else "failed", decision_id=row["decision_id"],
+            else row.get("commit_error") or (f"worker exited {row['agent_rc']}" if row["agent_rc"] else "check failed"))
+        run.unit(unit_id, state=state, decision_id=row["decision_id"],
                  branch=row["branch"], worktree=row["worktree"], log=row["log"], agent_rc=row["agent_rc"],
                  reason=reason)
 
@@ -1294,6 +1313,8 @@ def _execute(run: Run, goal: str, repo: Path, base: str, base_sha: str, context:
         # only updated after all jobs finish.
         if row.get("capped") and not _rebuild_unit(run, units[unit_id], row, manifest, pools, quota, host,
                                                    allow_lower, base_sha):
+            return False
+        if row.get("state") == "no-change" or row["agent_rc"] != 0 or row.get("commit_error"):
             return False
         if not row["accepted"]:
             return _fix_unit(run, units[unit_id], row, [], pools, quota, host, allow_lower, base_sha)
@@ -1312,8 +1333,8 @@ def _execute(run: Run, goal: str, repo: Path, base: str, base_sha: str, context:
     integration = _integrate(run, plan, rows, sound, repo, base_sha, pools, quota, host, allow_lower, goal)
     run.step("settling", "")
     _settle(run, rows)
-    all_merged = set(integration["merged"]) == {unit.id for unit in plan.units}
-    exit_code = 0 if integration["goal_check_passed"] and all_merged else 1
+    finished = set(integration["merged"]) | set(integration.get("no_change", []))
+    exit_code = 0 if integration["goal_check_passed"] and finished == {unit.id for unit in plan.units} else 1
     return _report(run, goal, plan, arms, integration, usage_before, exit_code, json_out)
 
 

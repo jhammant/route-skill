@@ -113,36 +113,39 @@ Print ONLY this, as the last thing (an empty list when the change is sound):
 """
 
 
-def _finding_from(raw: object) -> Finding | None:
-    """One well-formed finding, or None: a malformed entry is dropped, not fatal."""
-    if not isinstance(raw, dict) or not isinstance(raw.get("title"), str) or not raw["title"].strip():
-        return None
-    severity = str(raw.get("severity", "medium")).lower()
+def _finding_from(raw: object, index: int) -> Finding:
+    """Reject an incomplete review instead of losing a potentially real defect."""
+    if not isinstance(raw, dict):
+        raise ValueError(f"finding {index} must be an object")
+    for field in ("title", "severity", "detail"):
+        if not isinstance(raw.get(field), str) or not raw[field].strip():
+            raise ValueError(f"finding {index} needs a non-empty {field}")
+    severity = raw["severity"].strip().lower()
+    if severity not in SEVERITIES:
+        raise ValueError(f"finding {index} has an invalid severity")
     repro = raw.get("repro")
-    if not isinstance(repro, str) or not repro.strip():
-        repro = None
-    detail = raw.get("detail", "")
-    return Finding(title=raw["title"].strip(), severity=severity if severity in SEVERITIES else "medium",
-                   detail=detail if isinstance(detail, str) else json.dumps(detail), repro=repro)
+    if "repro" not in raw or (repro is not None and (not isinstance(repro, str) or not repro.strip())):
+        raise ValueError(f"finding {index} needs a repro command or null")
+    return Finding(title=raw["title"].strip(), severity=severity, detail=raw["detail"], repro=repro)
 
 
 def parse_findings(text: str) -> list[Finding]:
-    """The last marked findings list; no block means the reviewer found nothing to say."""
+    """Read the last marked list. Only an explicit empty list clears a review with no findings."""
     start = (text or "").rfind(FINDINGS_BEGIN)
     if start < 0:
-        return []
+        raise ValueError(f"reviewer printed no {FINDINGS_BEGIN} block")
     start += len(FINDINGS_BEGIN)
     stop = text.find(FINDINGS_END, start)
     if stop < 0:
         raise ValueError(f"{FINDINGS_BEGIN} has no matching {FINDINGS_END}")
     block = _FENCE.sub("", text[start:stop]).strip()
     try:
-        raw = json.loads(block) if block else []
+        raw = json.loads(block)
     except ValueError as exc:
         raise ValueError(f"findings are not valid JSON: {exc}") from None
     if not isinstance(raw, list):
         raise ValueError("findings must be a JSON list")
-    return [finding for finding in map(_finding_from, raw) if finding is not None]
+    return [_finding_from(item, index) for index, item in enumerate(raw, 1)]
 
 
 def parse_review(rc: int, text: str) -> list[Finding]:
@@ -154,8 +157,6 @@ def parse_review(rc: int, text: str) -> list[Finding]:
     """
     if rc != 0:
         raise ValueError(f"reviewer exited {rc}")
-    if FINDINGS_BEGIN not in (text or ""):
-        raise ValueError(f"reviewer printed no {FINDINGS_BEGIN} block")
     return parse_findings(text)
 
 

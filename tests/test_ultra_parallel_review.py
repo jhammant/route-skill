@@ -21,7 +21,7 @@ def execute(monkeypatch, tmp_path, unit_ids, *, max_parallel, rejected=(), swarm
     plan = Plan("Parallel review", "", "pytest", [Unit(uid, "task", "pytest") for uid in unit_ids])
     rows = {uid: dict(id=uid, arm="author", accepted=uid not in rejected,
                      worktree=str(tmp_path / uid), branch=f"unit-{uid}", log="unused",
-                     decision_id=f"decision-{uid}", agent_rc=1 if uid in rejected else 0)
+                     decision_id=f"decision-{uid}", agent_rc=0)
             for uid in (swarm_order or unit_ids)}
     pools = {"author": Pool(name="author", shapes=(), model=Model(name="claude-opus"))}
     quota = {"author": "ok"}

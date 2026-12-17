@@ -8,11 +8,14 @@ here reaches a network or a real model; quota is monkeypatched.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import subprocess
 import sys
 import textwrap
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -63,8 +66,14 @@ QUOTA = {"claude": "critical", "claude-work": "ok", "codex": "ok"}
 
 
 @pytest.fixture
-def repo(tmp_path):
+def repo(tmp_path, monkeypatch):
     """A repo whose checks are committed test scripts; units add the files they test."""
+    monkeypatch.chdir(tmp_path)
+    for name in list(os.environ):
+        if name.startswith("GIT_"):
+            monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     directory = tmp_path / "repo"
     (directory / "tests").mkdir(parents=True)
     for args in (("init", "-b", "main"), ("config", "user.name", "Ultra Test"),
@@ -690,6 +699,30 @@ def test_settle_outside_the_swarm_is_still_refused(repo, fake, monkeypatch):
 
 
 # -- guards --------------------------------------------------------------------
+
+def test_throwaway_worktrees_change_git_metadata_one_at_a_time(tmp_path, monkeypatch):
+    active = peak = 0
+    state_lock, metadata_lock = threading.Lock(), threading.Lock()
+
+    def fake_git(cwd, *args):
+        nonlocal active, peak
+        with state_lock:
+            active += 1
+            peak = max(peak, active)
+        time.sleep(0.02)
+        with state_lock:
+            active -= 1
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    def cycle(index):
+        with ultra._throwaway(tmp_path, tmp_path / f"review-{index}", "HEAD", lock=metadata_lock):
+            pass
+
+    monkeypatch.setattr(ultra, "_git", fake_git)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        list(executor.map(cycle, range(4)))
+    assert peak == 1
+
 
 def test_commits_refuse_any_branch_but_the_runs_own(repo, tmp_path):
     # Arrange: a worktree on ultra/x; a model then checks out another branch in it.

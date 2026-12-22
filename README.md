@@ -185,11 +185,32 @@ nothing. An explicit grade takes precedence over a later acceptance event.
 Route can also learn from what you keep, without asking you to score another
 model. `route taste scan` looks at recent Ultra and swarm branches. Work on your
 base branch counts as **kept**, including rebase and squash merges with the same
-patch. Kept verdicts wait for a two-day edit window: if you replace more than
-half its added lines during that window, it counts as **kept-edited**. Unlanded
-work is **pending** for 14 days, then **abandoned** if its branch was deleted or
-left untouched. Deleted branches need a recorded result commit; older runs
-without enough git metadata stay pending.
+patch. When a result commit was recorded, a moved branch can earn credit only
+if its history contains that commit or reproduces its changes, or if the branch
+was amended or rebased and most of the recorded lines landed. The two-day edit
+window starts when your base branch last moved to all of the work, which can be
+well after the commit was made. Work that lands in stages is judged as a whole,
+without the changes its branch only picked up from the base. If you replace more
+than half its added lines during that window, even after a rename, it counts as
+**kept-edited**. So do edits you made after the recorded result that reach the
+base branch with the work, in a merge, squash or fast-forward. Lines that only
+moved with their file don't count as added. If you revert work and later restore
+it, the window starts again.
+
+Unlanded work is **pending** until both the run and the latest branch activity,
+on the unit or on its run's integration branch, are at least 14 days old. Moving
+a branch to older commits is activity too. After that the work is
+**abandoned**. The same goes for work that was undone on its branch before the
+rest of the branch landed. Deleted branches need a recorded result commit, even
+when their run's integration landed.
+
+Work also stays pending when Git can't settle it. That covers a landing that is
+not in the base branch's reflog (in a fresh clone, say), a unit whose last
+commits never landed although most of its lines did, a branch that landed
+with none of the recorded lines or no link to them, a unit built on commits that
+reached the base through another branch and may be its own, work that agents
+mostly replaced before it landed, a recorded commit that no longer exists, and older
+runs without enough metadata.
 
 Kept work earns half a successful trial, kept-edited work a quarter, and
 abandoned work half a failed trial. A decision already settled by tests, review
@@ -247,10 +268,11 @@ the suggestion covers the whole session.
 
 `route roster` shows the order for planning, long-horizon coding, single-shot
 coding, review, writing and research. Add `--json` for the evidence behind
-each arm and any pending proposal. Implementation, refactoring, debugging
-and tests use long-horizon coding for hard, open-ended or long tasks.
-Other coding tasks in those shapes use single-shot coding. Batch jobs
-keep their cost rules.
+each arm and any pending proposal. While a new order waits, the table shows
+its results beside the active ones, as in `— (0) → 90.0% (30)`.
+Implementation, refactoring, debugging and tests use long-horizon coding for
+hard, open-ended or long tasks. Other coding tasks in those shapes use
+single-shot coding. Batch jobs keep their cost rules.
 
 Run `route roster refresh` once to activate the preview. Route then checks
 for new Modelcheck scores, model pins and settled results as you use it.
@@ -266,16 +288,28 @@ public results, tiers 3, 2, 1 and 0 start at 60, 55, 45 and 40. This keeps
 the two lower tiers below Ultra's default cutoff. Your own results for
 the current model get half the weight at 20 trials and more as you go.
 
+A new release with no public scores starts from the previous release in its
+line, at half the evidence and half the trials, marked
+`inherited from claude-opus-5-5`. Its own results replace the inherited
+trials one for one. Its own public scores end the inheritance, and the arm goes back to its own
+results and the neutral start until those scores activate. Trials do not
+carry over if the quantisation changed too. A bare tier such as `opus` means
+the newest release Route knows from the scores or your pins.
+
 Strength comes first. Ties favour measured results, then estimates from
 other roles, then fallbacks. A manual `rank` in `pools.toml` wins and is marked `manual`.
 Ultra and retries use the role order. For normal routing it separates
 arms with identical bandit evidence before quota pace breaks ties.
 
-An order change takes effect on first use after 48 consecutive hours with
-at least 0.5 evidence or 20 trials for **each** arm that moves in that role.
-If a proposal starts with thin evidence, the clock starts when it qualifies.
+Each role is judged on its own and has its own clock. A new order takes effect
+on first use after 48 consecutive hours of good evidence. An arm with less than
+0.5 evidence **and** fewer than 20 trials holds its role back only when its own
+score causes the move, not when a better-proven arm passes it. Arms with no
+balance or critical quota are ignored. If a role starts with thin evidence, its
+clock starts when it qualifies.
 `route roster hold` freezes the order until `route roster apply` accepts
-the proposal. Use `apply` to accept early or when the evidence is thin.
+the proposal. Use `apply` to accept every role early or when the evidence is
+thin.
 
 ## One retry
 
@@ -300,7 +334,8 @@ Evidence belongs to a shape, tier, arm **and** the model name, quantisation
 and version from `pools.toml`. Update those fields when the underlying model
 changes. An upgrade starts from the rule priors, plus any enabled benchmark
 or community priors matching that identity. It inherits zero trials from the
-previous model. Switching back restores the earlier evidence. Similar-task
+previous model. Only the [role order](#roster) lets a new release borrow from
+the one before it. Switching back restores the earlier evidence. Similar-task
 memory and federation also keep models separate. Exports use the model
 recorded at the time of the work.
 

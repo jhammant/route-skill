@@ -197,7 +197,7 @@ def assign_units(manifest: dict, args: argparse.Namespace, quota: dict) -> tuple
     provider_counts: Counter = Counter()
     advice = getattr(quota, "parallelism", {})
     if not getattr(args, "plan_only", False):
-        roster.current()  # Apply due changes once before the read-only unit plans.
+        roster.current(probe=not args.no_quota)  # Apply due changes once before the read-only unit plans.
     for unit in manifest["units"]:
         text = "\n\n".join(part for part in (manifest["shared"], unit["task"]) if part)
         opts = _options(args, manifest, unit)

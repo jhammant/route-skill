@@ -185,11 +185,32 @@ nothing. An explicit grade takes precedence over a later acceptance event.
 Route can also learn from what you keep, without asking you to score another
 model. `route taste scan` looks at recent Ultra and swarm branches. Work on your
 base branch counts as **kept**, including rebase and squash merges with the same
-patch. Kept verdicts wait for a two-day edit window: if you replace more than
-half its added lines during that window, it counts as **kept-edited**. Unlanded
-work is **pending** for 14 days, then **abandoned** if its branch was deleted or
-left untouched. Deleted branches need a recorded result commit; older runs
-without enough git metadata stay pending.
+patch. When a result commit was recorded, a moved branch can earn credit only
+if its history contains that commit or reproduces its changes, or if the branch
+was amended or rebased and most of the recorded lines landed. The two-day edit
+window starts when your base branch last moved to all of the work, which can be
+well after the commit was made. Work that lands in stages is judged as a whole,
+without the changes its branch only picked up from the base. If you replace more
+than half its added lines during that window, even after a rename, it counts as
+**kept-edited**. So do edits you made after the recorded result that reach the
+base branch with the work, in a merge, squash or fast-forward. Lines that only
+moved with their file don't count as added. If you revert work and later restore
+it, the window starts again.
+
+Unlanded work is **pending** until both the run and the latest branch activity,
+on the unit or on its run's integration branch, are at least 14 days old. Moving
+a branch to older commits is activity too. After that the work is
+**abandoned**. The same goes for work that was undone on its branch before the
+rest of the branch landed. Deleted branches need a recorded result commit, even
+when their run's integration landed.
+
+Work also stays pending when Git can't settle it. That covers a landing that is
+not in the base branch's reflog (in a fresh clone, say), a unit whose last
+commits never landed although most of its lines did, a branch that landed
+with none of the recorded lines or no link to them, a unit built on commits that
+reached the base through another branch and may be its own, work that agents
+mostly replaced before it landed, a recorded commit that no longer exists, and older
+runs without enough metadata.
 
 Kept work earns half a successful trial, kept-edited work a quarter, and
 abandoned work half a failed trial. A decision already settled by tests, review

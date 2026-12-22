@@ -206,7 +206,8 @@ def plan_task(text: str, opts: argparse.Namespace, *, quota=None, exclude=(),
             adjustments[arm] = weekly_adjustment(quota_keys(arm, pools), quota, k)
         if record or memory.salt_path.is_file():
             neighbours = memory.neighbours(text, shape, candidates, models=router.models)
-        ranks = roster.active_ranks(roster.role_for(shape, tier, horizon), pools, preview=not record)
+        ranks = roster.active_ranks(roster.role_for(shape, tier, horizon), pools, preview=not record,
+                                    probe=not args.no_quota)
         chosen = router.select(shape, tier, result.eligible, prefer=prefer,
                                record_impression=False, neighbours=neighbours, quota_adjustment=adjustments,
                                model_ranks=ranks or {a: fallback_rank(pools[a]) for a in candidates},
@@ -417,7 +418,8 @@ def _stronger(row: dict, text: str) -> PlanContext | None:
     router = _build_router()
     eligible = router.available(shape, tier, eligible)
     horizon = row.get("horizon") or ("long" if is_long_horizon(text) else "short")
-    arm = escalate(router, shape, tier, failed, eligible, pools, recorded=True, horizon=horizon)
+    arm = escalate(router, shape, tier, failed, eligible, pools, recorded=True, horizon=horizon,
+                   probe=not row["no_quota"])
     if not arm:
         return None
     decision = Decision(row["cell"], shape, tier, eligible, arm, f"escalation:{failed}",

@@ -775,11 +775,11 @@ def test_arm_that_cannot_be_chosen_does_not_hold_a_role(headroom, clock, capsys,
     assert entry(result["roles"], "review", "deepseek")["evidence"] == (0.4 if spent else 0)
 
 
-def pin_worker(model):
+def pin_worker(model, quant=""):
     config_dir().mkdir(exist_ok=True)
     (config_dir() / "pools.toml").write_text(
         f'[pools.worker]\nshapes = ["coding:implement", "coding:review"]\ndispatch = "worker {{task}}"\n'
-        f'model = {{name="{model}"}}\n')
+        f'model = {{name="{model}", quant="{quant}"}}\n')
 
 
 def test_new_release_starts_from_the_previous_one_at_half_weight(capsys):
@@ -869,7 +869,7 @@ def test_bare_tier_follows_the_newest_known_release(capsys):
 
     # Assert: results filed under the bare name stay whole and are not counted twice.
     assert before["catalogue"] == OPUS and before["public"] == 90
-    assert after["catalogue"] == "claude-opus-5-6" and after["why"] == "inherited from claude-opus-5-5"
+    assert after["catalogue"] == "claude-opus-5-6" and after["why"] == "inherited from claude-opus-5-5 + outcomes"
     assert before["n"] == after["n"] == 10
 
 
@@ -887,8 +887,150 @@ def test_new_release_of_a_bare_tier_does_not_hold_its_role(grades, solid, capsys
 
     # Assert: the discount alone can be approved. A few grades of its own still need more evidence.
     assert proposal["roles"]["review"][0]["arm"] == "codex"
-    assert entry(proposal["roles"], "review", "claude")["why"] == "inherited from claude-opus-5-5"
+    assert entry(proposal["roles"], "review", "claude")["inherited"] == OPUS
     assert proposal["solid"]["review"] is solid
+
+
+@pytest.mark.parametrize("held", [False, True])
+def test_live_row_does_not_inherit_once_the_new_release_has_scores(held, capsys):
+    # Arrange: the old release leads and the new one has scored badly.
+    write_scores(review=board(**{OPUS: (100, 1), GPT: (65, 1), "claude-opus-5-6": (20, 1)}))
+    pin_worker(OPUS)
+    run_json(capsys, "refresh")
+    if held:
+        run_json(capsys, "hold")
+
+    # Act
+    pin_worker("claude-opus-5-6")
+    result = run_json(capsys)
+    ranks = roster.active_ranks("review", load_pools())
+
+    # Assert: neutral until its own low score is approved, and never ahead of Codex.
+    live, proposed = (entry(view["roles"], "review", "worker") for view in (result, result["proposal"]))
+    assert live["strength"] == 55 and live["why"] == "fallback" and live["inherited"] is None
+    assert proposed["strength"] == 20 and proposed["why"] == "public"
+    assert ranks["codex"] > ranks["worker"]
+
+
+def test_live_row_does_not_inherit_past_a_nearer_release(capsys):
+    # Arrange: the worker skips a release that has its own scores.
+    write_scores(review=board(**{"claude-opus-4-8": (100, 1), OPUS: (30, 1)}))
+    pin_worker("claude-opus-4-8")
+    run_json(capsys, "refresh")
+
+    # Act
+    pin_worker("claude-opus-5-6")
+    result = run_json(capsys)
+
+    # Assert
+    live, proposed = (entry(view["roles"], "review", "worker") for view in (result, result["proposal"]))
+    assert live["why"] == "fallback" and live["strength"] == 55
+    assert proposed["why"] == "inherited from claude-opus-5-5" and proposed["strength"] == 40
+
+
+@pytest.mark.parametrize("scores", [True, False])
+def test_changed_quantisation_carries_no_trials_live_or_proposed(scores, capsys):
+    # Arrange
+    write_scores(review=board(**({OPUS: (90, 1)} if scores else {})))
+    pin_worker(OPUS, quant="8bit")
+    Router(models={"worker": f"{OPUS}@8bit@"}).adjust("coding:review", "simple", "worker", 40, 40)
+    assert entry(run_json(capsys, "refresh")["roles"], "review", "worker")["n"] == 40
+
+    # Act
+    pin_worker("claude-opus-5-6", quant="4bit")
+    result = run_json(capsys)
+
+    # Assert: public scores describe the release at any quantisation. Trials do not.
+    for view in (result, result["proposal"]):
+        row = entry(view["roles"], "review", "worker")
+        assert row["n"] == 0 and row["success_rate"] is None
+        assert row["why"] == ("inherited from claude-opus-5-5" if scores else "fallback")
+        assert row["strength"] == (70 if scores else 55)
+
+
+def test_new_release_inherits_nothing_in_a_role_the_old_one_never_proved(clock, capsys):
+    # Arrange: review results only, then a new release and strong planning results for Codex.
+    write_scores()
+    pin_worker(OPUS)
+    Router(models={"worker": OPUS}).adjust("coding:review", "simple", "worker", 40, 40)
+    run_json(capsys, "refresh")
+    pin_worker("claude-opus-5-6")
+    Router().adjust("orchestration", "simple", "codex", 30, 30)
+
+    # Act
+    pending = run_json(capsys)
+    clock[0] += roster.AUTO_AFTER
+    planning = run_json(capsys)["roles"]["planning"]
+
+    # Assert
+    row = entry(pending["roles"], "planning", "worker")
+    assert row["why"] == "fallback" and row["inherited"] is None
+    assert entry(pending["roles"], "review", "worker")["why"] == "inherited from claude-opus-5-5"
+    assert pending["proposal"]["solid"]["planning"]
+    assert planning[0]["arm"] == "codex" and planning[0]["n"] == 30
+
+
+def test_own_results_count_as_direct_evidence_beside_inherited_ones(capsys):
+    # Arrange: 40 old trials leave 20 inherited.
+    write_scores(review=board(**{OPUS: (90, 1)}))
+    pin_worker("claude-opus-5-6")
+    Router(models={"worker": OPUS}).adjust("coding:review", "simple", "worker", 40, 40)
+    router = Router(models={"worker": "claude-opus-5-6"})
+
+    def review():
+        return entry(run_json(capsys)["roles"], "review", "worker")
+
+    # Act
+    before = review()
+    router.adjust("coding:review", "simple", "worker", 5, 5)
+    some = review()
+    router.adjust("coding:review", "simple", "worker", 25, 25)
+    write_scores()
+    replaced = review()
+
+    # Assert
+    assert before["borrowed"] == 20 and not roster.priority(before).direct
+    assert some["n"] == 20 and some["borrowed"] == 15 and roster.priority(some).direct
+    assert some["why"] == "inherited from claude-opus-5-5 + outcomes"
+    # With every trial replaced and no scores left to borrow, nothing is inherited.
+    assert replaced["n"] == 30 and replaced["why"] == "fallback + outcomes" and roster.priority(replaced).direct
+
+
+def test_bare_tier_resolves_to_a_release_known_only_from_a_pin(capsys):
+    # Arrange
+    write_scores()
+    pin_worker("claude-opus-5-6")
+
+    # Act
+    row = entry(run_json(capsys)["roles"], "review", "claude")
+
+    # Assert
+    assert row["model"] == "opus" and row["catalogue"] == "claude-opus-5-6"
+
+
+def test_no_quota_leaves_a_refresh_that_needs_quota_for_later(clock, capsys, monkeypatch):
+    # Arrange: thin DeepSeek overtakes, so judging review needs its balance.
+    write_scores(review=board(**{OPUS: (60, 1), GPT: (70, 1)}))
+    run_json(capsys, "refresh")
+    write_scores(review=board(**{OPUS: (65, 1), GPT: (60, 1), "deepseek-v4-pro": (100, 0.4)}))
+    probes = []
+    monkeypatch.setattr(roster, "fetch_quota", lambda: probes.append(1) or {"deepseek": "critical"})
+    path = state_dir() / "roster.json"
+    saved = path.read_bytes()
+    args = ["--shape", "coding:review", "--tier", "simple", "--host", "claude", "--no-llm", "--plan-only"]
+
+    # Act: a plan, its retry and a swarm all skip quota.
+    assert cli.main([*args, "--no-quota", "review the parser"]) == 0
+    cli._stronger({**Stats().decisions()[0], "chosen": "kimi"}, "review the parser")
+    from route.swarm_dispatch import assign_units
+    swarm = cli._parser("auto").parse_args(["swarm", "unused.json", "--no-quota"])
+    assign_units({"shared": "", "units": []}, swarm, {})
+    skipped = list(probes), path.read_bytes()
+    assert roster.current()["proposal"]["solid"]["review"]
+
+    # Assert: nothing was judged on a guess, and the next ordinary use reads quota once.
+    assert skipped == ([], saved)
+    assert probes == [1]
 
 
 @pytest.mark.parametrize("solid", [True, False])

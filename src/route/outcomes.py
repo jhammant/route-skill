@@ -157,17 +157,19 @@ def escalate(
     already_escalated: bool = False,
     recorded: bool = False,
     horizon: str = "short",
+    probe: bool = True,
 ) -> str | None:
     """Retry once on the next-stronger eligible arm; None when capped.
 
     Records a negative outcome for the arm being escalated away from.
+    ``probe=False`` keeps a roster refresh from reading quota.
     """
     if already_escalated or failed_arm not in pools:
         return None
     if not recorded:
         record_failure(router, shape, tier, failed_arm)
     role = role_for(shape, tier, horizon)
-    ranks = active_ranks(role, pools)
+    ranks = active_ranks(role, pools, probe=probe)
     if ranks:
         strengths = ranks
     elif role and any(pool.rank is not None for pool in pools.values()):

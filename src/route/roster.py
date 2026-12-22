@@ -76,11 +76,17 @@ def _renamed(pool: Pool, name: str) -> Pool:
     return replace(pool, model=replace(pool.model, name=name))
 
 
-def _catalogue(pools: dict[str, Pool], boards: Boards) -> dict[str, str]:
-    """A pinned release counts as known before any board has scored it."""
-    known = {model for board in boards.values() for model in board}
-    known |= {catalogue_id(pool, known) for pool in pools.values()}
-    return {arm: catalogue_id(pool, known) for arm, pool in pools.items()}
+def _releases(pools: dict[str, Pool], boards: Boards) -> dict[str, bool]:
+    """Every known model, and whether it has public scores. A pinned release is known before it has any."""
+    known = {}
+    for board in boards.values():
+        for model, item in board.items():
+            known[model] = known.get(model, False) or item.evidence > 0
+    for pool in pools.values():
+        model = catalogue_id(pool, known)
+        if _release(model):  # an unresolved bare tier is not a release
+            known.setdefault(model, False)
+    return known
 
 
 def _outcomes(router: Router) -> dict:
@@ -143,10 +149,10 @@ def _infer(scores: list[Score]) -> Score | None:
 
 
 def _entry(pool: Pool, model: str, public: Score | None, inferred: Score | None, wins: float, n: float,
-           inherited: str | None = None) -> dict:
+           inherited: str | None = None, borrowed: float = 0) -> dict:
     # Subtracting fractional seeds and swarm shares can leave e.g. 19.999999999999996
     # trials. Keep roundoff out of both the approval boundary and rank ties.
-    wins, n = round(wins, 10), round(n, 10)
+    wins, n, borrowed = round(wins, 10), round(n, 10), round(borrowed, 10)
     if public and not public.evidence:
         public = None
     if public:
@@ -160,7 +166,7 @@ def _entry(pool: Pool, model: str, public: Score | None, inferred: Score | None,
              else FALLBACK_STRENGTH[name_rank(pool)])
     strength = round((LOCAL_WEIGHT * prior + 100 * wins) / (LOCAL_WEIGHT + n), 10)
     rank = _rank(strength)
-    if n and not inherited:
+    if n > borrowed:
         why += " + outcomes"
     if pool.rank is not None:
         rank = pool.rank
@@ -169,20 +175,29 @@ def _entry(pool: Pool, model: str, public: Score | None, inferred: Score | None,
                 strength=strength, rank=rank, manual=pool.rank,
                 public=public.score if public else None, inferred=inferred.score if inferred else None,
                 evidence=estimate.evidence if estimate else 0, newest=estimate.newest if estimate else None,
-                success_rate=wins / n if n else None, n=n, inherited=inherited, why=why)
+                success_rate=wins / n if n else None, n=n, inherited=inherited, borrowed=borrowed, why=why)
+
+
+def _older(pool: Pool, model: str, previous: str) -> Pool:
+    """The same arm and quantisation on an earlier release. A bare tier keeps its name."""
+    return _renamed(pool, pool.model.name.lower().replace(model, previous))
 
 
 def _inherit(pool: Pool, model: str, row: dict, wins: float = 0, n: float = 0) -> dict:
     """Start a new release from the previous one's row, at half its evidence and trials.
 
-    Its own results replace the inherited trials one for one. Dropping them all
-    at the first grade would send a strong model straight back to neutral.
+    Trials only carry over when nothing but the release changed. Its own results
+    replace them one for one. Dropping them all at the first grade would send a
+    strong model straight back to neutral.
     """
     score = row["public"] if row["public"] is not None else row.get("inferred")
     estimate = Score(score, row["evidence"] / 2, row["newest"]) if score is not None else None
-    kept = max(0, row["n"] / 2 - n)
+    same = row["model"] == _older(pool, model, row["catalogue"]).model.ident() != pool.model.ident()
+    kept = max(0, row["n"] / 2 - n) if same else 0
+    if not estimate and not kept:
+        return _entry(pool, model, None, None, wins, n)  # The old release proved nothing here.
     return _entry(pool, model, None, estimate, wins + (row["success_rate"] or 0) * kept, n + kept,
-                  inherited=row["catalogue"])
+                  inherited=row["catalogue"], borrowed=kept)
 
 
 class Priority(NamedTuple):
@@ -198,7 +213,7 @@ def priority(row: dict) -> Priority:
     if manual is not None:
         # An explicit zero stays below even an unmeasured model.
         return Priority(manual, manual != 0, True)
-    direct = row["public"] is not None or (row["n"] > 0 and not row.get("inherited"))
+    direct = row["public"] is not None or row["n"] > row.get("borrowed", 0)
     estimated = row.get("inferred") is not None or bool(row.get("inherited"))
     return Priority(row["rank"], True, direct, not direct and estimated)
 
@@ -211,8 +226,8 @@ def role_pools(pools: dict[str, Pool]) -> list[Pool]:
 def build(pools: dict[str, Pool], boards: Boards) -> dict:
     router = Router(models={arm: pool.model.ident() for arm, pool in pools.items()})
     counts = _outcomes(router)
-    models = _catalogue(pools, boards)
-    scored = {model for board in boards.values() for model, item in board.items() if item.evidence}
+    releases = _releases(pools, boards)
+    scored = {model for model, has_scores in releases.items() if has_scores}
 
     def inferred(model: str) -> Score | None:
         # The estimate is only used where this role contributes no evidence.
@@ -220,20 +235,17 @@ def build(pools: dict[str, Pool], boards: Boards) -> dict:
 
     roles = {role: [] for role in ROLES}
     for pool in sorted(role_pools(pools), key=lambda p: p.name):
-        model, ident = models[pool.name], pool.model.ident()
+        model = catalogue_id(pool, releases)
         previous = None
         if model not in scored:
             tried = [(_renamed(pool, old.split("@")[0]), old) for _, arm, old in counts if arm == pool.name]
             previous = _previous(model, scored | {catalogue_id(p, scored) for p, old in tried
                                                   if p.model.ident() == old})
-        if previous:
-            older = _renamed(pool, pool.model.name.lower().replace(model, previous))
         for role in ROLES:
-            wins, n = counts.get((role, pool.name, ident), (0, 0))
+            wins, n = counts.get((role, pool.name, pool.model.ident()), (0, 0))
             if previous:
-                # A bare tier keeps one identity across releases, so those trials are already its own.
-                old_ident = older.model.ident()
-                old = counts.get((role, pool.name, old_ident), (0, 0)) if old_ident != ident else (0, 0)
+                older = _older(pool, model, previous)
+                old = counts.get((role, pool.name, older.model.ident()), (0, 0))
                 row = _entry(older, previous, boards[role].get(previous), inferred(previous), *old)
                 roles[role].append(_inherit(pool, model, row, wins, n))
             else:
@@ -245,7 +257,9 @@ def build(pools: dict[str, Pool], boards: Boards) -> dict:
 
 def candidates(pools: dict[str, Pool], boards: Boards) -> list[dict]:
     suggestions = []
-    for arm, current in _catalogue(pools, boards).items():
+    releases = _releases(pools, boards)
+    for arm, pool in pools.items():
+        current = catalogue_id(pool, releases)
         release = _release(current)
         if not release:
             continue
@@ -282,7 +296,7 @@ def _moves(active: dict, roles: dict) -> dict:
     return moves
 
 
-def _proven(active: list[dict], rows: list[dict], pools: dict[str, Pool]) -> bool:
+def _proven(active: list[dict], rows: list[dict], pools: dict[str, Pool], releases: dict[str, bool]) -> bool:
     """Would the order stand if every thinly evidenced arm kept the score it is using now?
 
     Being passed by a better-proven arm is no reason for a thin one to hold it back.
@@ -294,7 +308,7 @@ def _proven(active: list[dict], rows: list[dict], pools: dict[str, Pool]) -> boo
         if old and old["model"] == row["model"] and old["catalogue"] == row["inherited"]:
             # A bare tier has moved to a new release. Losing half its evidence is not a new claim.
             return _inherit(pool, row["catalogue"], old, (old["success_rate"] or 0) * old["n"], old["n"])
-        return _live_row(pool, old)
+        return _live_row(pool, old, releases)
 
     kept = [unproven(row) if row["evidence"] < MIN_EVIDENCE and row["n"] < MIN_TRIALS else row for row in rows]
     return _positions(sorted(kept, key=priority, reverse=True)) == _positions(rows)
@@ -308,7 +322,8 @@ class _QuotaNeeded(Exception):
     """Probing quota is slow, so it must not happen while the state lock is held."""
 
 
-def _propose(state: dict, roles: dict, pools: dict[str, Pool], quota: dict | None, now: float) -> None:
+def _propose(state: dict, roles: dict, pools: dict[str, Pool], releases: dict[str, bool],
+             quota: dict | None, now: float) -> None:
     """Judge each role on its own evidence, with its own approval window."""
     active, old = state["active"], state["proposal"]
     moves = _moves(active, roles)
@@ -327,7 +342,7 @@ def _propose(state: dict, roles: dict, pools: dict[str, Pool], quota: dict | Non
     solid, proposed_at = {}, {}
     for role in moves:
         rows = roles[role]
-        solid[role] = agree(lambda before, after: _proven(before, after, pools), active[role], rows)
+        solid[role] = agree(lambda before, after: _proven(before, after, pools, releases), active[role], rows)
         # The same order must spend a full window continuously backed by solid
         # evidence. A refresh within that window must not extend it.
         waiting = (old and role in old["moves"] and old["solid"][role] == solid[role]
@@ -390,11 +405,17 @@ def _inputs() -> list:
     return stamps
 
 
-def update(action: str) -> dict:
-    """Serialize refresh, approval and lazy activation in one atomic file."""
+def update(action: str, *, probe: bool = True) -> dict | None:
+    """Serialize refresh, approval and lazy activation in one atomic file.
+
+    Without ``probe``, a refresh that needs quota changes nothing and returns
+    None. Guessing would restart a role's clock.
+    """
     try:
         return _update(action, None)
     except _QuotaNeeded:
+        if not probe:
+            return None
         return _update(action, fetch_quota())
 
 
@@ -424,33 +445,46 @@ def _update(action: str, quota: dict | None) -> dict:
             if not state:
                 state = dict(active=roles, held=False, proposal=None)
             else:
-                _propose(state, roles, pools, quota, now)
+                _propose(state, roles, pools, _releases(pools, boards), quota, now)
                 _activate(state, _due(state, now))
             state.update(inputs=inputs, candidates=candidates(pools, boards))
         atomic_write(directory / "roster.json", json.dumps(state, allow_nan=False) + "\n")
         return state
 
 
-def current(*, preview: bool = False) -> dict | None:
+def current(*, preview: bool = False, probe: bool = True) -> dict | None:
     state = _read()
     if state and not preview:
         try:
             if _due(state, time.time()) or state["inputs"] != _inputs():
-                return update("auto")
+                return update("auto", probe=probe) or state
         except (ValueError, OSError) as exc:
             print(f"route: keeping the active roster after a refresh error ({exc})", file=sys.stderr)
     return state
 
 
-def _live_row(pool: Pool, row: dict | None) -> dict:
+def _known_releases(pools: dict[str, Pool], rows: Iterable[dict]) -> dict[str, bool]:
+    """Only a changed pin needs the scores. Without them nothing is inherited."""
+    if all(row["arm"] not in pools or pools[row["arm"]].model.ident() == row["model"] for row in rows):
+        return {}
+    try:
+        return _releases(pools, read_scores())
+    except ValueError:
+        return {}
+
+
+def _live_row(pool: Pool, row: dict | None, releases: dict[str, bool]) -> dict:
     """A pending or held snapshot may still contain a retired model's results."""
     # Recalculate pure fallbacks too. A pending proposal from an older
     # version must not leave a stale tier above Ultra's admission floor.
-    model = catalogue_id(pool)
+    model = catalogue_id(pool, releases)
     if not row or not (row["evidence"] or row["n"]):
         return _entry(pool, model, None, None, 0, 0)
     if pool.model.ident() != row["model"]:
-        if _previous(model, [row["catalogue"]]):
+        # The same rule as build(): no scores of its own, and no nearer release with scores.
+        old = row["catalogue"]
+        nearest = _previous(model, [old, *(m for m, has_scores in releases.items() if has_scores)])
+        if releases.get(model) is False and nearest == old:
             return _inherit(pool, model, row)
         return _entry(pool, model, None, None, 0, 0)
     if pool.rank != row.get("manual"):
@@ -458,22 +492,24 @@ def _live_row(pool: Pool, row: dict | None) -> dict:
         inferred = (Score(row["inferred"], row["evidence"], row["newest"])
                     if row.get("inferred") is not None else None)
         return _entry(pool, row["catalogue"], public, inferred, (row["success_rate"] or 0) * row["n"], row["n"],
-                      inherited=row.get("inherited"))
+                      inherited=row.get("inherited"), borrowed=row.get("borrowed", 0))
     return row
 
 
 def live_rows(role: str, pools: dict[str, Pool], state: dict | None) -> dict[str, dict]:
     """Match active evidence to today's model pins. A new release inherits, any other new model falls back."""
     rows = {row["arm"]: row for row in state["active"].get(role, [])} if state else {}
-    return {arm: _live_row(pool, rows.get(arm)) for arm, pool in pools.items()}
+    releases = _known_releases(pools, rows.values())
+    return {arm: _live_row(pool, rows.get(arm), releases) for arm, pool in pools.items()}
 
 
-def active_ranks(role: str | None, pools: dict[str, Pool], *, preview: bool = False) -> dict[str, Priority]:
+def active_ranks(role: str | None, pools: dict[str, Pool], *, preview: bool = False,
+                 probe: bool = True) -> dict[str, Priority]:
     """Only return live matches. Only a later release in the same line may inherit the old record."""
     if not role:
         return {}
     try:
-        state = current(preview=preview)
+        state = current(preview=preview, probe=probe)
         if not state:
             return {}
         return {arm: priority(row) for arm, row in live_rows(role, pools, state).items()}
@@ -555,9 +591,10 @@ def command(action: str | None, as_json: bool) -> int:
     if state:
         summary = _summary(state)
         pools = load_pools()
+        releases = _known_releases(pools, [r for rows in state["active"].values() for r in rows])
         roles = {}
         for role, rows in state["active"].items():
-            live = [_live_row(pools[r["arm"]], r) for r in rows if r["arm"] in pools]
+            live = [_live_row(pools[r["arm"]], r, releases) for r in rows if r["arm"] in pools]
             roles[role] = sorted(live, key=priority, reverse=True)
     else:
         summary = "Preview. Run route roster refresh to activate."

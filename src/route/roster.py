@@ -9,11 +9,13 @@ import re
 import sys
 import time
 from collections import defaultdict
+from dataclasses import replace
 from datetime import datetime, timezone
 from itertools import groupby
 from pathlib import Path
-from typing import NamedTuple
+from typing import Iterable, NamedTuple
 
+from .eligibility import fetch_quota, gate_keys
 from .pools import Pool, load_pools, name_rank
 from .public_scores import LONG, ROLES, SINGLE, Boards, Score, read_scores, scores_path
 from .router import Router, parse_cell
@@ -26,15 +28,7 @@ MIN_EVIDENCE = 0.5
 MIN_TRIALS = 20
 # Keep tiers 0 and 1 below Ultra's strength-50 admission threshold.
 FALLBACK_STRENGTH = (40, 45, 55, 60)
-ROSTER_VERSION = 3
-
-ALIASES = {
-    "fable": "claude-fable-5-2",
-    "opus": "claude-opus-5-5",
-    "sonnet": "claude-sonnet-5-5",
-    "kimi-k3.1-pro": "k3.1-pro",
-    "kimi-k3": "k3",
-}
+ROSTER_VERSION = 4
 
 
 def role_for(shape: str, tier: str, horizon: str = "short") -> str | None:
@@ -44,15 +38,56 @@ def role_for(shape: str, tier: str, horizon: str = "short") -> str | None:
             "writing": "writing", "research": "research"}.get(shape)
 
 
-def catalogue_id(pool: Pool) -> str:
+def _release(model: str):
+    """Compare numeric releases within a product line, preserving size and variant."""
+    match = re.fullmatch(r"([a-z-]+)(\d+(?:\.\d+)*)(.*)", model.rsplit("/", 1)[-1].removeprefix("kimi-"))
+    if not match:
+        return None
+    prefix, version, variant = match.groups()
+    if prefix.startswith("claude-") and re.fullmatch(r"-\d+", variant):
+        version, variant = version + variant, ""
+    return (prefix, variant), tuple(map(int, re.split(r"[.-]", version)))
+
+
+def _newest(line: tuple, known: Iterable[str], *, before: tuple | None = None) -> str | None:
+    """The newest known release in a product line, or the newest one before a given version."""
+    releases = [(release[1], model) for model in known if (release := _release(model)) and release[0] == line]
+    return max((r for r in releases if before is None or r[0] < before), default=(None, None))[1]
+
+
+def _previous(model: str, known: Iterable[str]) -> str | None:
+    release = _release(model)
+    return _newest(release[0], known, before=release[1]) if release else None
+
+
+def catalogue_id(pool: Pool, known: Iterable[str] = ()) -> str:
+    """The name the public boards use. A bare tier such as "opus" is its newest known release."""
     name = pool.model.name.lower().removeprefix("kimi-code/")
     if name == "deepseek" and pool.model.version == "v4-pro+flash":
         return "deepseek-v4-pro"  # flash only runs batch shapes
-    return ALIASES.get(name, name)
+    if name in known:
+        return name
+    if name.startswith("kimi-k"):
+        return name.removeprefix("kimi-")
+    return _newest((f"claude-{name}-", ""), known) or name
+
+
+def _renamed(pool: Pool, name: str) -> Pool:
+    return replace(pool, model=replace(pool.model, name=name))
+
+
+def _catalogue(pools: dict[str, Pool], boards: Boards) -> dict[str, str]:
+    """A pinned release counts as known before any board has scored it."""
+    known = {model for board in boards.values() for model in board}
+    known |= {catalogue_id(pool, known) for pool in pools.values()}
+    return {arm: catalogue_id(pool, known) for arm, pool in pools.items()}
 
 
 def _outcomes(router: Router) -> dict:
-    """Aggregate real trial mass, including partial grades, without counting a log row twice."""
+    """Aggregate real trial mass, including partial grades, without counting a log row twice.
+
+    Retired models stay under their own identity, so a new release can start from the previous one.
+    """
     totals = defaultdict(lambda: [0.0, 0.0])
     # The bandit keys omit horizon. Split out long tasks whose explicit tier
     # bypassed the usual hard floor, using the final settled share in the log.
@@ -61,7 +96,7 @@ def _outcomes(router: Router) -> dict:
         if row.get("horizon") != "long" and "+long-horizon" not in (row.get("why") or ""):
             continue
         arm, weight, score = row.get("chosen"), row.get("trial_weight"), row.get("final_score")
-        if not weight or score is None or row.get("model") != router.models.get(arm):
+        if not weight or score is None or not row.get("model"):
             continue
         split = long[row["shape"], row["tier"], arm, row["model"]]
         split[0] += score * weight
@@ -75,7 +110,7 @@ def _outcomes(router: Router) -> dict:
         # Retain the bandit's full identity through the horizon split and the
         # final join. Unversioned legacy counts cannot identify today's model.
         for (arm, model), (wins, losses) in router.history(shape, tier).items():
-            if not model or model != router.models.get(arm):
+            if not model:
                 continue
             if role == SINGLE:
                 long_wins, long_losses = long[shape, tier, arm, model]
@@ -107,7 +142,8 @@ def _infer(scores: list[Score]) -> Score | None:
     return Score(mean, total / (2 * len(scores)), max(s.newest for s in scores))
 
 
-def _entry(pool: Pool, public: Score | None, inferred: Score | None, wins: float, n: float) -> dict:
+def _entry(pool: Pool, model: str, public: Score | None, inferred: Score | None, wins: float, n: float,
+           inherited: str | None = None) -> dict:
     # Subtracting fractional seeds and swarm shares can leave e.g. 19.999999999999996
     # trials. Keep roundoff out of both the approval boundary and rank ties.
     wins, n = round(wins, 10), round(n, 10)
@@ -117,22 +153,36 @@ def _entry(pool: Pool, public: Score | None, inferred: Score | None, wins: float
         inferred = None
         why = "public"
     else:
-        why = "inferred from other roles" if inferred else "fallback"
+        why = (f"inherited from {inherited}" if inherited
+               else "inferred from other roles" if inferred else "fallback")
     estimate = public or inferred
     prior = (_shrink(estimate.score, estimate.evidence) if estimate
              else FALLBACK_STRENGTH[name_rank(pool)])
     strength = round((LOCAL_WEIGHT * prior + 100 * wins) / (LOCAL_WEIGHT + n), 10)
     rank = _rank(strength)
-    if n:
+    if n and not inherited:
         why += " + outcomes"
     if pool.rank is not None:
         rank = pool.rank
         why = f"manual rank {rank} ({why})"
-    return dict(arm=pool.name, model=pool.model.ident(), catalogue=catalogue_id(pool),
+    return dict(arm=pool.name, model=pool.model.ident(), catalogue=model,
                 strength=strength, rank=rank, manual=pool.rank,
                 public=public.score if public else None, inferred=inferred.score if inferred else None,
                 evidence=estimate.evidence if estimate else 0, newest=estimate.newest if estimate else None,
-                success_rate=wins / n if n else None, n=n, why=why)
+                success_rate=wins / n if n else None, n=n, inherited=inherited, why=why)
+
+
+def _inherit(pool: Pool, model: str, row: dict, wins: float = 0, n: float = 0) -> dict:
+    """Start a new release from the previous one's row, at half its evidence and trials.
+
+    Its own results replace the inherited trials one for one. Dropping them all
+    at the first grade would send a strong model straight back to neutral.
+    """
+    score = row["public"] if row["public"] is not None else row.get("inferred")
+    estimate = Score(score, row["evidence"] / 2, row["newest"]) if score is not None else None
+    kept = max(0, row["n"] / 2 - n)
+    return _entry(pool, model, None, estimate, wins + (row["success_rate"] or 0) * kept, n + kept,
+                  inherited=row["catalogue"])
 
 
 class Priority(NamedTuple):
@@ -148,8 +198,9 @@ def priority(row: dict) -> Priority:
     if manual is not None:
         # An explicit zero stays below even an unmeasured model.
         return Priority(manual, manual != 0, True)
-    direct = row["public"] is not None or row["n"] > 0
-    return Priority(row["rank"], True, direct, not direct and row.get("inferred") is not None)
+    direct = row["public"] is not None or (row["n"] > 0 and not row.get("inherited"))
+    estimated = row.get("inferred") is not None or bool(row.get("inherited"))
+    return Priority(row["rank"], True, direct, not direct and estimated)
 
 
 def role_pools(pools: dict[str, Pool]) -> list[Pool]:
@@ -160,34 +211,41 @@ def role_pools(pools: dict[str, Pool]) -> list[Pool]:
 def build(pools: dict[str, Pool], boards: Boards) -> dict:
     router = Router(models={arm: pool.model.ident() for arm, pool in pools.items()})
     counts = _outcomes(router)
+    models = _catalogue(pools, boards)
+    scored = {model for board in boards.values() for model, item in board.items() if item.evidence}
+
+    def inferred(model: str) -> Score | None:
+        # The estimate is only used where this role contributes no evidence.
+        return _infer([b[model] for b in boards.values() if model in b and b[model].evidence])
+
     roles = {role: [] for role in ROLES}
     for pool in sorted(role_pools(pools), key=lambda p: p.name):
-        model = catalogue_id(pool)
-        # The estimate is only used where this role contributes no evidence.
-        inferred = _infer([b[model] for b in boards.values() if model in b and b[model].evidence])
+        model, ident = models[pool.name], pool.model.ident()
+        previous = None
+        if model not in scored:
+            tried = [(_renamed(pool, old.split("@")[0]), old) for _, arm, old in counts if arm == pool.name]
+            previous = _previous(model, scored | {catalogue_id(p, scored) for p, old in tried
+                                                  if p.model.ident() == old})
+        if previous:
+            older = _renamed(pool, pool.model.name.lower().replace(model, previous))
         for role in ROLES:
-            trials = counts[role, pool.name, pool.model.ident()]
-            roles[role].append(_entry(pool, boards[role].get(model), inferred, *trials))
+            wins, n = counts.get((role, pool.name, ident), (0, 0))
+            if previous:
+                # A bare tier keeps one identity across releases, so those trials are already its own.
+                old_ident = older.model.ident()
+                old = counts.get((role, pool.name, old_ident), (0, 0)) if old_ident != ident else (0, 0)
+                row = _entry(older, previous, boards[role].get(previous), inferred(previous), *old)
+                roles[role].append(_inherit(pool, model, row, wins, n))
+            else:
+                roles[role].append(_entry(pool, model, boards[role].get(model), inferred(model), wins, n))
     for rows in roles.values():
         rows.sort(key=priority, reverse=True)
     return roles
 
 
-def _release(model: str):
-    """Compare numeric releases within a product line, preserving size and variant."""
-    match = re.fullmatch(r"([a-z-]+)(\d+(?:\.\d+)*)(.*)", model.rsplit("/", 1)[-1])
-    if not match:
-        return None
-    prefix, version, variant = match.groups()
-    if prefix.startswith("claude-") and re.fullmatch(r"-\d+", variant):
-        version, variant = version + variant, ""
-    return (prefix, variant), tuple(map(int, re.split(r"[.-]", version)))
-
-
 def candidates(pools: dict[str, Pool], boards: Boards) -> list[dict]:
     suggestions = []
-    for arm, pool in pools.items():
-        current = catalogue_id(pool)
+    for arm, current in _catalogue(pools, boards).items():
         release = _release(current)
         if not release:
             continue
@@ -224,37 +282,76 @@ def _moves(active: dict, roles: dict) -> dict:
     return moves
 
 
-def _propose(state: dict, roles: dict, now: float) -> None:
-    moves = _moves(state["active"], roles)
-    old = state["proposal"]
-    if not moves:
-        state["proposal"] = None
-        if not state["held"]:
-            state["active"] = roles
-        return
+def _proven(active: list[dict], rows: list[dict], pools: dict[str, Pool]) -> bool:
+    """Would the order stand if every thinly evidenced arm kept the score it is using now?
 
-    solid = True
-    for role, arms in moves.items():
-        rows = {r["arm"]: r for r in roles[role]}
-        for arm in arms:
-            row = rows.get(arm)
-            if not row or (row["evidence"] < MIN_EVIDENCE and row["n"] < MIN_TRIALS):
-                solid = False
+    Being passed by a better-proven arm is no reason for a thin one to hold it back.
+    """
+    now = {row["arm"]: row for row in active}
 
-    # The same order must spend a full window continuously backed by solid
-    # evidence. A refresh within that window must not extend it.
-    proposed_at = now
-    if old and old["solid"] == solid and not _moves(old["roles"], roles) and all(
-        [r["model"] for r in old["roles"][role]] == [r["model"] for r in roles[role]] for role in moves
-    ):
-        proposed_at = old["proposed_at"]
-    state["proposal"] = dict(roles=roles, moves=moves, proposed_at=proposed_at, solid=solid)
+    def unproven(row: dict) -> dict:
+        pool, old = pools[row["arm"]], now.get(row["arm"])
+        if old and old["model"] == row["model"] and old["catalogue"] == row["inherited"]:
+            # A bare tier has moved to a new release. Losing half its evidence is not a new claim.
+            return _inherit(pool, row["catalogue"], old, (old["success_rate"] or 0) * old["n"], old["n"])
+        return _live_row(pool, old)
+
+    kept = [unproven(row) if row["evidence"] < MIN_EVIDENCE and row["n"] < MIN_TRIALS else row for row in rows]
+    return _positions(sorted(kept, key=priority, reverse=True)) == _positions(rows)
 
 
-def _due(state: dict, now: float) -> bool:
+def _same_order(old: list[dict], rows: list[dict]) -> bool:
+    return _positions(old) == _positions(rows) and [r["model"] for r in old] == [r["model"] for r in rows]
+
+
+class _QuotaNeeded(Exception):
+    """Probing quota is slow, so it must not happen while the state lock is held."""
+
+
+def _propose(state: dict, roles: dict, pools: dict[str, Pool], quota: dict | None, now: float) -> None:
+    """Judge each role on its own evidence, with its own approval window."""
+    active, old = state["active"], state["proposal"]
+    moves = _moves(active, roles)
+    if not state["held"]:
+        active.update({role: rows for role, rows in roles.items() if role not in moves})
+
+    def agree(check, *orders: list[dict]) -> bool:
+        # An arm that cannot be chosen now has no say. Quota is only read when one could matter.
+        if check(*orders):
+            return True
+        if quota is None:
+            raise _QuotaNeeded
+        return check(*([row for row in rows if not any(quota.get(key) == "critical"
+                                                       for key in gate_keys(row["arm"], pools))] for rows in orders))
+
+    solid, proposed_at = {}, {}
+    for role in moves:
+        rows = roles[role]
+        solid[role] = agree(lambda before, after: _proven(before, after, pools), active[role], rows)
+        # The same order must spend a full window continuously backed by solid
+        # evidence. A refresh within that window must not extend it.
+        waiting = (old and role in old["moves"] and old["solid"][role] == solid[role]
+                   and agree(_same_order, old["roles"][role], rows))
+        proposed_at[role] = old["proposed_at"][role] if waiting else now
+    state["proposal"] = dict(roles=roles, moves=moves, proposed_at=proposed_at, solid=solid) if moves else None
+
+
+def _due(state: dict, now: float) -> list[str]:
     proposal = state["proposal"]
-    return bool(proposal and proposal["solid"] and not state["held"]
-                and now >= proposal["proposed_at"] + AUTO_AFTER)
+    if not proposal or state["held"]:
+        return []
+    return [role for role in proposal["moves"]
+            if proposal["solid"][role] and now >= proposal["proposed_at"][role] + AUTO_AFTER]
+
+
+def _activate(state: dict, due: list[str]) -> None:
+    proposal = state["proposal"]
+    for role in due:
+        state["active"][role] = proposal["roles"][role]
+        for part in ("moves", "proposed_at", "solid"):
+            del proposal[part][role]
+    if proposal and not proposal["moves"]:
+        state["proposal"] = None
 
 
 def _read() -> dict | None:
@@ -265,6 +362,11 @@ def _read() -> dict | None:
                 or not isinstance(state["active"], dict) or set(state["active"]) != set(ROLES)
                 or "proposal" not in state or "candidates" not in state):
             raise ValueError
+        proposal = state["proposal"]
+        if proposal and type(proposal["solid"]) is bool:
+            # Version 3 judged every role together. Each one starts from that shared verdict and clock.
+            for part in ("solid", "proposed_at"):
+                proposal[part] = dict.fromkeys(proposal["moves"], proposal[part])
         return state
     except FileNotFoundError:
         return None
@@ -290,6 +392,13 @@ def _inputs() -> list:
 
 def update(action: str) -> dict:
     """Serialize refresh, approval and lazy activation in one atomic file."""
+    try:
+        return _update(action, None)
+    except _QuotaNeeded:
+        return _update(action, fetch_quota())
+
+
+def _update(action: str, quota: dict | None) -> dict:
     directory = state_dir()
     with state_lock(directory):
         state = _read()
@@ -315,10 +424,8 @@ def update(action: str) -> dict:
             if not state:
                 state = dict(active=roles, held=False, proposal=None)
             else:
-                _propose(state, roles, now)
-                if _due(state, now):
-                    state["active"] = roles
-                    state["proposal"] = None
+                _propose(state, roles, pools, quota, now)
+                _activate(state, _due(state, now))
             state.update(inputs=inputs, candidates=candidates(pools, boards))
         atomic_write(directory / "roster.json", json.dumps(state, allow_nan=False) + "\n")
         return state
@@ -339,24 +446,30 @@ def _live_row(pool: Pool, row: dict | None) -> dict:
     """A pending or held snapshot may still contain a retired model's results."""
     # Recalculate pure fallbacks too. A pending proposal from an older
     # version must not leave a stale tier above Ultra's admission floor.
-    if not row or pool.model.ident() != row["model"] or not (row["evidence"] or row["n"]):
-        return _entry(pool, None, None, 0, 0)
+    model = catalogue_id(pool)
+    if not row or not (row["evidence"] or row["n"]):
+        return _entry(pool, model, None, None, 0, 0)
+    if pool.model.ident() != row["model"]:
+        if _previous(model, [row["catalogue"]]):
+            return _inherit(pool, model, row)
+        return _entry(pool, model, None, None, 0, 0)
     if pool.rank != row.get("manual"):
         public = Score(row["public"], row["evidence"], row["newest"]) if row["public"] is not None else None
         inferred = (Score(row["inferred"], row["evidence"], row["newest"])
                     if row.get("inferred") is not None else None)
-        return _entry(pool, public, inferred, (row["success_rate"] or 0) * row["n"], row["n"])
+        return _entry(pool, row["catalogue"], public, inferred, (row["success_rate"] or 0) * row["n"], row["n"],
+                      inherited=row.get("inherited"))
     return row
 
 
 def live_rows(role: str, pools: dict[str, Pool], state: dict | None) -> dict[str, dict]:
-    """Match active evidence to today's model pins, falling back for new models."""
+    """Match active evidence to today's model pins. A new release inherits, any other new model falls back."""
     rows = {row["arm"]: row for row in state["active"].get(role, [])} if state else {}
     return {arm: _live_row(pool, rows.get(arm)) for arm, pool in pools.items()}
 
 
 def active_ranks(role: str | None, pools: dict[str, Pool], *, preview: bool = False) -> dict[str, Priority]:
-    """Only return live matches. A new model must never inherit the old one's record."""
+    """Only return live matches. Only a later release in the same line may inherit the old record."""
     if not role:
         return {}
     try:
@@ -391,22 +504,35 @@ def _summary(state: dict) -> str:
                 if after[arm][0] > before[arm][0]:
                     changes.append(f"{arm} drops to #{after[arm][0] + 1} for {role}")
     if state["held"]:
-        when = "The current roster is held until you run route roster apply."
-    elif not proposal["solid"]:
-        when = "Evidence is thin. Run route roster apply to accept the change."
+        when = ["The current roster is held until you run route roster apply."]
     else:
-        at = datetime.fromtimestamp(proposal["proposed_at"] + AUTO_AFTER, timezone.utc)
-        when = f"Activates on the first use from {at:%Y-%m-%d %H:%M} UTC unless you run route roster hold."
-    return f"Route proposes a new order. {'. '.join(changes)}. {when}"
+        when, dates = [], defaultdict(list)
+        for role, solid in proposal["solid"].items():
+            dates[proposal["proposed_at"][role] + AUTO_AFTER if solid else math.inf].append(role)
+        for at, roles in sorted(dates.items()):
+            names = ", ".join(roles)
+            if at == math.inf:
+                when.append(f"Evidence is thin for {names}. Run route roster apply to accept every change now.")
+            else:
+                day = datetime.fromtimestamp(at, timezone.utc)
+                when.append(f"From {day:%Y-%m-%d %H:%M} UTC the first use activates {names}, "
+                            "unless you run route roster hold.")
+    return f"Route proposes a new order. {'. '.join(changes)}. {' '.join(when)}"
 
 
-def _table(roles: dict) -> str:
+def _outcome_text(row: dict) -> str:
+    return f"{row['success_rate']:.1%} ({row['n']:g})" if row["n"] else "— (0)"
+
+
+def _table(roles: dict, proposed: dict) -> str:
     """Share a line only for tied arms with identical evidence."""
-    fields = ("rank", "strength", "public", "inferred", "evidence", "newest", "success_rate", "n", "why")
+    fields = ("rank", "strength", "public", "inferred", "evidence", "newest", "success_rate", "n", "why", "pending")
     lines = []
     for role, rows in roles.items():
         lines.append(("", role, "", "", "", ""))
         positions = _positions(rows)
+        pending = {row["arm"]: _outcome_text(row) for row in proposed.get(role, [])}
+        rows = [dict(row, pending=pending.get(row["arm"], _outcome_text(row))) for row in rows]
         for _, group in groupby(rows, key=lambda r: tuple(r.get(f) for f in fields)):
             row, *others = group
             arms = ", ".join(r["arm"] for r in [row, *others])
@@ -414,12 +540,14 @@ def _table(roles: dict) -> str:
             strength = f"{row['strength']:.2f}" if row["strength"] is not None else "—"
             score = row["public"] if row["public"] is not None else row.get("inferred")
             public = f"{score:.2f} ({row['evidence']:.2f}, {row['newest']})" if score is not None else "—"
-            rate = f"{row['success_rate']:.1%}" if row["n"] else "—"
-            lines.append((str(place), arms, strength, public, f"{rate} ({row['n']:g})", row["why"]))
-    width = max(len(line[1]) for line in lines)
-    header = ("#", "Arm", "Blend", "Score (evidence, newest)", "Outcomes (n)", "Why")
-    return "\n".join(f"{place:>2}  {arms:<{width}}  {strength:>6}  {public:<25}  {rate:>12}  {why}"
-                     if place else f"\n{arms}" for place, arms, strength, public, rate, why in [header, *lines])
+            outcomes = _outcome_text(row)
+            if row["pending"] != outcomes:
+                outcomes += f" → {row['pending']}"
+            lines.append((str(place), arms, strength, public, outcomes, row["why"]))
+    header = ("#", "Arm", "Blend", "Score (evidence, newest)", "Outcomes (n) → pending", "Why")
+    width, wide = (max(len(line[i]) for line in [header, *lines]) for i in (1, 4))
+    return "\n".join(f"{place:>2}  {arms:<{width}}  {strength:>6}  {public:<25}  {outcomes:<{wide}}  {why}"
+                     if place else f"\n{arms}" for place, arms, strength, public, outcomes, why in [header, *lines])
 
 
 def command(action: str | None, as_json: bool) -> int:
@@ -444,5 +572,5 @@ def command(action: str | None, as_json: bool) -> int:
         for c in state["candidates"]:
             print(f"{c['model']} would rank #{c['rank']} for {c['role']}. Pin it in pools.toml on the {c['arm']} arm.")
     if not action:
-        print(_table(roles))
+        print(_table(roles, state["proposal"]["roles"] if state["proposal"] else {}))
     return 0

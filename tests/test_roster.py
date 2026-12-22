@@ -1,5 +1,6 @@
 """Isolated evidence, approvals and the actual consumers of the active order."""
 
+import fcntl
 import json
 import shutil
 from dataclasses import replace
@@ -187,7 +188,7 @@ def test_first_refresh_then_auto_on_use_exactly_48_hours_from_first_proposal(clo
     assert (state_dir() / "roster.json").stat().st_mode & 0o777 == 0o600
     write_scores(planning=board(**{OPUS: (60, 0.5), GPT: (80, 0.5)}), **other)
     proposed = run_json(capsys, "refresh")
-    assert proposed["proposal"]["solid"] and "codex rises to #1" in proposed["summary"]
+    assert proposed["proposal"]["solid"] == {"planning": True} and "codex rises to #1" in proposed["summary"]
     assert proposed["proposal"]["moves"] == {"planning": ["claude", "codex"]}
 
     # Act: refresh with another score, same order, just before the deadline.
@@ -221,16 +222,17 @@ def test_held_or_one_thin_arm_needs_apply(hold, clock, capsys, pools):
     applied = run_json(capsys, "apply")
 
     # Assert
-    assert pending["proposal"]["solid"] == hold
+    assert pending["proposal"]["solid"]["planning"] == hold
     assert waiting["held"] == hold and waiting["proposal"] and before == "claude"
     assert not applied["held"] and applied["proposal"] is None
     assert pick("planner", pools, {}) == "codex"
 
 
-@pytest.mark.parametrize("codex_wins,solid", [(9, True), (0, False)])
-def test_new_bandit_results_propose_without_a_manual_refresh(clock, capsys, codex_wins, solid):
-    # Arrange: 9 wins swaps the two measured arms. Zero also moves every
-    # unmeasured fallback up one place, so that wider proposal must wait.
+@pytest.mark.parametrize("codex_wins,passed", [(9, False), (0, True)])
+def test_new_bandit_results_activate_without_a_manual_refresh(clock, capsys, codex_wins, passed):
+    # Arrange: 9 wins swaps the two measured arms. Zero also moves every unmeasured
+    # fallback up one place. That used to block the change. The fallbacks have no
+    # new results of their own, so being passed is no longer a reason to wait.
     write_scores(review=board(**{GPT: (75, 0.1), OPUS: (65, 0.1)}))
     run_json(capsys, "refresh")
     router = Router()
@@ -243,9 +245,10 @@ def test_new_bandit_results_propose_without_a_manual_refresh(clock, capsys, code
     after_window = run_json(capsys)
 
     # Assert
-    assert pending["proposal"]["solid"] is solid and pending["roles"]["review"][0]["arm"] == "codex"
-    assert ("kimi" in pending["proposal"]["moves"]["review"]) is not solid
-    assert after_window["roles"]["review"][0]["arm"] == ("claude" if solid else "codex")
+    assert pending["proposal"]["solid"] == {"review": True}
+    assert pending["roles"]["review"][0]["arm"] == "codex"
+    assert ("kimi" in pending["proposal"]["moves"]["review"]) is passed
+    assert after_window["roles"]["review"][0]["arm"] == "claude" and after_window["proposal"] is None
 
 
 def test_new_order_gets_new_timer_and_reversion_cancels(clock, capsys):
@@ -265,7 +268,7 @@ def test_new_order_gets_new_timer_and_reversion_cancels(clock, capsys):
     reverted = run_json(capsys, "refresh")
 
     # Assert
-    assert changed["proposal"]["proposed_at"] == clock[0] - 2
+    assert changed["proposal"]["proposed_at"]["review"] == clock[0] - 2
     assert reverted["proposal"] is None
 
 
@@ -518,8 +521,9 @@ def test_manual_rank_wins_over_inference_and_is_explicit_in_both_views(capsys):
     assert "manual rank 3 (inferred from other roles)" in table
 
 
-def test_thin_inferred_moves_keep_whole_proposal_pending(clock, capsys):
+def test_thin_inferred_moves_do_not_hold_back_the_measured_role(clock, capsys):
     # Arrange a measured change with .5 evidence that propagates to the other roles at .25.
+    # The thin roles used to keep planning pending too. Each role now waits on its own evidence.
     write_scores(planning=board(**{OPUS: (80, 1), GPT: (60, 1)}))
     run_json(capsys, "refresh")
     write_scores(planning=board(**{OPUS: (60, 0.5), GPT: (80, 0.5)}))
@@ -530,14 +534,16 @@ def test_thin_inferred_moves_keep_whole_proposal_pending(clock, capsys):
     current = run_json(capsys)
 
     # Assert
-    assert not pending["solid"] and set(pending["moves"]) == set(ROLES)
+    assert pending["solid"] == {role: role == "planning" for role in ROLES}
     assert pending["roles"]["review"][0]["evidence"] == 0.25
+    assert current["roles"]["planning"][0]["arm"] == "codex"
     assert current["roles"]["review"][0]["arm"] == "claude"
-    assert current["proposal"]["roles"]["review"][0]["arm"] == "codex"
+    assert set(current["proposal"]["moves"]) == set(ROLES) - {"planning"}
+    assert "Evidence is thin for long-horizon agentic coding" in current["summary"]
 
 
 @pytest.mark.parametrize("replacement", [
-    Model("gpt-6.3-astra"), Model(GPT, quant="4bit"), Model(GPT, version="2"),
+    Model("gpt-6.3-sol"), Model(GPT, quant="4bit"), Model(GPT, version="2"),
 ])
 def test_repin_does_not_display_or_reuse_retired_trials_while_pending(replacement, capsys):
     # Arrange: the old model has won repeatedly, including a delayed grade.
@@ -581,7 +587,7 @@ def test_thin_becoming_solid_restarts_the_full_approval_window(clock, capsys):
     run_json(capsys, "refresh")
     write_scores(**{r: board(**{OPUS: (75, 0.4), GPT: (90, 0.4)}) for r in ROLES})
     thin = run_json(capsys, "refresh")["proposal"]
-    assert not thin["solid"]
+    assert not any(thin["solid"].values())
     clock[0] += 7 * 86400
 
     # Act
@@ -593,8 +599,8 @@ def test_thin_becoming_solid_restarts_the_full_approval_window(clock, capsys):
     due = run_json(capsys)
 
     # Assert
-    assert solid["proposal"] and solid["proposal"]["solid"]
-    assert solid["proposal"]["proposed_at"] == thin["proposed_at"] + 7 * 86400
+    assert solid["proposal"]["solid"] == dict.fromkeys(ROLES, True)
+    assert solid["proposal"]["proposed_at"] == {r: thin["proposed_at"][r] + 7 * 86400 for r in ROLES}
     assert waiting["roles"]["review"][0]["arm"] == "claude"
     assert due["proposal"] is None and due["roles"]["review"][0]["arm"] == "codex"
 
@@ -666,7 +672,7 @@ def test_old_export_cannot_auto_approve_a_move(clock, capsys):
     result = run_json(capsys)
 
     # Assert
-    assert not pending["solid"] and pending["roles"]["review"][0]["evidence"] == 0.25
+    assert not any(pending["solid"].values()) and pending["roles"]["review"][0]["evidence"] == 0.25
     assert result["proposal"] and result["roles"]["review"][0]["arm"] == "claude"
 
 
@@ -701,3 +707,231 @@ def test_explicit_zero_stays_below_a_measured_zero(capsys):
     # Assert
     assert [row["arm"] for row in rows[-2:]] == ["codex", "claude"]
     assert retry == "codex"
+
+
+def test_strong_role_activates_on_time_while_another_keeps_changing(clock, capsys):
+    # Arrange
+    steady = board(**{OPUS: (90, 1), GPT: (80, 1), KIMI: (70, 1)})
+    write_scores(**dict.fromkeys(ROLES, steady))
+    run_json(capsys, "refresh")
+    review = board(**{OPUS: (80, 1), GPT: (90, 1), KIMI: (70, 1)})
+
+    # Act: writing has a new leader or runner-up every day.
+    for step, scores in enumerate([(80, 90, 70), (70, 80, 90), (80, 70, 90)]):
+        clock[0] += 86400 if step else 0
+        writing = board(**{model: (score, 1) for model, score in zip((OPUS, GPT, KIMI), scores)})
+        write_scores(**{**dict.fromkeys(ROLES, steady), "review": review, "writing": writing})
+        result = run_json(capsys, "refresh")
+
+    # Assert
+    assert result["roles"]["review"][0]["arm"] == "codex"
+    assert result["roles"]["writing"][0]["arm"] == "claude"
+    assert result["proposal"]["proposed_at"] == {"writing": clock[0]}
+
+
+@pytest.mark.parametrize("kimi_score,solid", [(66, True), (100, False)])
+def test_thin_arm_holds_its_role_only_when_its_own_score_makes_the_move(kimi_score, solid, clock, capsys):
+    # Arrange: thin Kimi leads Codex. Its score then changes as Codex, with full evidence, moves up.
+    write_scores(review=board(**{OPUS: (90, 1), KIMI: (65, 0.4), GPT: (52, 1)}))
+    run_json(capsys, "refresh")
+    codex = 80 if solid else 52
+    opus = 90 if solid else 65
+
+    # Act: 66 is ordinary drift that Codex passes. At 100 Kimi itself passes Opus.
+    write_scores(review=board(**{OPUS: (opus, 1), KIMI: (kimi_score, 0.4), GPT: (codex, 1)}))
+    pending = run_json(capsys, "refresh")["proposal"]
+
+    # Assert
+    assert "kimi" in pending["moves"]["review"]
+    assert pending["solid"]["review"] is solid
+
+
+@pytest.mark.parametrize("headroom", ["critical", "ok"])
+def test_arm_that_cannot_be_chosen_does_not_hold_a_role(headroom, clock, capsys, monkeypatch):
+    # Arrange: DeepSeek overtakes Opus on thin evidence, with or without a balance.
+    probes = []
+
+    def quota():
+        # A slow probe must not keep other sessions from recording results.
+        with (state_dir() / ".evidence.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        probes.append(1)
+        return {"deepseek": headroom}
+
+    monkeypatch.setattr(roster, "fetch_quota", quota)
+    write_scores(review=board(**{OPUS: (60, 1), GPT: (70, 1)}))
+    run_json(capsys, "refresh")
+    assert not probes
+    write_scores(review=board(**{OPUS: (65, 1), GPT: (60, 1), "deepseek-v4-pro": (100, 0.4)}))
+
+    # Act
+    pending = run_json(capsys, "refresh")["proposal"]
+    clock[0] += roster.AUTO_AFTER
+    result = run_json(capsys)
+
+    # Assert
+    spent = headroom == "critical"
+    assert probes and pending["solid"]["review"] is spent
+    assert entry(result["roles"], "review", "deepseek")["evidence"] == (0.4 if spent else 0)
+
+
+def pin_worker(model):
+    config_dir().mkdir(exist_ok=True)
+    (config_dir() / "pools.toml").write_text(
+        f'[pools.worker]\nshapes = ["coding:implement", "coding:review"]\ndispatch = "worker {{task}}"\n'
+        f'model = {{name="{model}"}}\n')
+
+
+def test_new_release_starts_from_the_previous_one_at_half_weight(capsys):
+    # Arrange: 40 trials at 75% on the old release, and nothing at all on the new one.
+    write_scores(review=board(**{OPUS: (90, 0.8), "claude-opus-4-8": (10, 1), "claude-sonnet-5-5": (20, 1)}))
+    pin_worker(OPUS)
+    Router(models={"worker": OPUS}).adjust("coding:review", "simple", "worker", 40, 30)
+    old = entry(run_json(capsys, "refresh")["roles"], "review", "worker")
+
+    # Act: the first command after the pin changes, then the settled roster.
+    pin_worker("claude-opus-5-6")
+    live = entry(run_json(capsys)["roles"], "review", "worker")
+    ranks = roster.active_ranks("review", load_pools())
+    planning = entry(run_json(capsys, "apply")["roles"], "planning", "worker")
+
+    # Assert: 50 + 40 * .4 = 66 blended equally with 20 trials at 75%.
+    assert old["strength"] == pytest.approx((20 * 82 + 3000) / 60) and old["inherited"] is None
+    assert live["why"] == "inherited from claude-opus-5-5" and live["model"] == "claude-opus-5-6"
+    assert live["strength"] == pytest.approx(70.5) and ranks["worker"].rank == live["rank"]
+    assert live["evidence"] == 0.4 and live["n"] == 20 and live["success_rate"] == 0.75
+    assert live["public"] is None and not ranks["worker"].direct
+    # A role the old release was only estimated in is halved again: 82 at .4 becomes .2.
+    assert planning["why"] == live["why"] and planning["evidence"] == pytest.approx(0.2)
+
+
+def test_new_release_keeps_its_start_after_a_first_grade_and_yields_to_its_own_scores(capsys):
+    # Arrange
+    write_scores(review=board(**{OPUS: (90, 1)}))
+    pin_worker("claude-opus-5-6")
+    Router(models={"worker": OPUS}).adjust("coding:review", "simple", "worker", 40, 40)
+    router = Router(models={"worker": "claude-opus-5-6"})
+
+    def review():
+        return entry(run_json(capsys)["roles"], "review", "worker")
+
+    # Act
+    router.adjust("coding:review", "simple", "worker", 1, 0)
+    first = review()
+    router.adjust("coding:review", "simple", "worker", 29, 0)
+    own = review()
+    write_scores(review=board(**{OPUS: (90, 1), "claude-opus-5-6": (95, 1)}))
+    scored = review()
+
+    # Assert: one failure replaces one inherited trial. Thirty replace them all.
+    assert first["n"] == 20 and first["success_rate"] == pytest.approx(0.95)
+    assert own["n"] == 30 and own["success_rate"] == 0
+    assert scored["public"] == 95 and scored["why"] == "public + outcomes" and scored["n"] == 30
+
+
+@pytest.mark.parametrize("new", ["claude-opus-6", "claude-opus-5-6"])
+def test_only_an_earlier_release_with_results_is_inherited(new, capsys):
+    # Arrange: a later release, another line and an empty score are not a starting point.
+    write_scores(review=board(**{"claude-opus-7": (99, 1), "claude-sonnet-5-5": (99, 1), OPUS: (99, 0)}))
+    pin_worker(new)
+
+    # Act
+    row = entry(run_json(capsys)["roles"], "review", "worker")
+
+    # Assert
+    assert row["why"] == "fallback" and row["strength"] == 55 and row["inherited"] is None
+
+
+def test_provider_prefix_keeps_inherited_trials(capsys):
+    # Arrange
+    settings = Path.home() / ".kimi-code/config.toml"
+    settings.write_text('default_model = "kimi-code/k3.2-pro"')
+    write_scores(review=board(**{"k3.1-pro": (90, 1)}))
+    old = Model("kimi-code/k3.1-pro").ident()
+    Router(models={"kimi": old}).adjust("coding:review", "simple", "kimi", 10, 10)
+
+    # Act
+    row = entry(run_json(capsys)["roles"], "review", "kimi")
+
+    # Assert
+    assert row["why"] == "inherited from k3.1-pro" and row["n"] == 5 and row["evidence"] == 0.5
+
+
+def test_bare_tier_follows_the_newest_known_release(capsys):
+    # Arrange: the boards know two releases, and a pin names a third before it has scores.
+    write_scores(review=board(**{"claude-opus-4-8": (10, 1), OPUS: (90, 1), "claude-opus-5-5-fast": (20, 1)}))
+    Router().adjust("coding:review", "simple", "claude", 10, 10)
+
+    # Act
+    before = entry(run_json(capsys)["roles"], "review", "claude")
+    pin_worker("claude-opus-5-6")
+    after = entry(run_json(capsys)["roles"], "review", "claude")
+
+    # Assert: results filed under the bare name stay whole and are not counted twice.
+    assert before["catalogue"] == OPUS and before["public"] == 90
+    assert after["catalogue"] == "claude-opus-5-6" and after["why"] == "inherited from claude-opus-5-5"
+    assert before["n"] == after["n"] == 10
+
+
+@pytest.mark.parametrize("grades,solid", [(0, True), (3, False)])
+def test_new_release_of_a_bare_tier_does_not_hold_its_role(grades, solid, capsys):
+    # Arrange: Opus leads Codex until its new release starts at half the evidence.
+    write_scores(review=board(**{OPUS: (80, 0.8), GPT: (65, 1)}))
+    pin_worker(OPUS)
+    run_json(capsys, "refresh")
+    pin_worker("claude-opus-5-6")
+    Router().adjust("coding:review", "simple", "claude", grades, 0)
+
+    # Act
+    proposal = run_json(capsys)["proposal"]
+
+    # Assert: the discount alone can be approved. A few grades of its own still need more evidence.
+    assert proposal["roles"]["review"][0]["arm"] == "codex"
+    assert entry(proposal["roles"], "review", "claude")["why"] == "inherited from claude-opus-5-5"
+    assert proposal["solid"]["review"] is solid
+
+
+@pytest.mark.parametrize("solid", [True, False])
+def test_version_3_file_loads_and_moves_to_a_clock_per_role(solid, clock, capsys):
+    # Arrange: a saved file with one verdict, one clock and rows without the inherited field.
+    write_scores(**{r: board(**{OPUS: (90, 1), GPT: (80, 1)}) for r in ROLES})
+    run_json(capsys, "refresh")
+    write_scores(**{r: board(**{OPUS: (80, 1), GPT: (90, 1)}) for r in ROLES})
+    run_json(capsys, "refresh")
+    path = state_dir() / "roster.json"
+    state = json.loads(path.read_text())
+    started = clock[0]
+    state["proposal"].update(solid=solid, proposed_at=started)
+    state["inputs"][0] = 3
+    for rows in [*state["active"].values(), *state["proposal"]["roles"].values()]:
+        for row in rows:
+            del row["inherited"]
+    path.write_text(json.dumps(state))
+
+    # Act
+    clock[0] += 3600
+    migrated = run_json(capsys)
+    clock[0] = started + roster.AUTO_AFTER
+    result = run_json(capsys)
+
+    # Assert: an approved window carries on. A blocked one starts when the evidence qualifies.
+    assert json.loads(path.read_text())["inputs"][0] == roster.ROSTER_VERSION == 4
+    assert migrated["proposal"]["solid"] == dict.fromkeys(ROLES, True)
+    assert migrated["proposal"]["proposed_at"] == dict.fromkeys(ROLES, started if solid else started + 3600)
+    assert result["roles"]["review"][0]["arm"] == ("codex" if solid else "claude")
+
+
+def test_table_shows_pending_outcomes_beside_the_active_ones(clock, capsys):
+    # Arrange
+    write_scores(review=board(**{OPUS: (70, 1), GPT: (60, 1)}))
+    Router().adjust("coding:review", "simple", "claude", 4, 3)
+    run_json(capsys, "refresh")
+    Router().adjust("coding:review", "simple", "codex", 30, 30)
+
+    # Act
+    assert cli.main(["roster"]) == 0
+    review = capsys.readouterr().out.split("\nreview\n")[1].split("\n\n")[0].splitlines()
+
+    # Assert
+    assert "75.0% (4)" in review[0] and "→" not in review[0]
+    assert "— (0) → 100.0% (30)" in review[1]

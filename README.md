@@ -269,10 +269,11 @@ the current model get half the weight at 20 trials and more as you go.
 
 A new release with no public scores starts from the previous release in its
 line, at half the evidence and half the trials, marked
-`inherited from claude-opus-5-5`. Its own results replace the inherited trials
-one for one, and its own public scores end the inheritance. Trials do not
-carry over if the quantisation changed too. A bare tier such
-as `opus` means the newest release Route knows from the scores or your pins.
+`inherited from claude-opus-5-5`. Its own results replace the inherited
+trials one for one. Its own public scores end the inheritance, and the arm goes back to its own
+results and the neutral start until those scores activate. Trials do not
+carry over if the quantisation changed too. A bare tier such as `opus` means
+the newest release Route knows from the scores or your pins.
 
 Strength comes first. Ties favour measured results, then estimates from
 other roles, then fallbacks. A manual `rank` in `pools.toml` wins and is marked `manual`.

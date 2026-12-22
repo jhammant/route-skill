@@ -912,7 +912,7 @@ def test_live_row_does_not_inherit_once_the_new_release_has_scores(held, capsys)
     assert ranks["codex"] > ranks["worker"]
 
 
-def test_live_row_does_not_inherit_past_a_nearer_release(capsys):
+def test_live_row_inherits_from_the_nearest_release(capsys):
     # Arrange: the worker skips a release that has its own scores.
     write_scores(review=board(**{"claude-opus-4-8": (100, 1), OPUS: (30, 1)}))
     pin_worker("claude-opus-4-8")
@@ -924,8 +924,8 @@ def test_live_row_does_not_inherit_past_a_nearer_release(capsys):
 
     # Assert
     live, proposed = (entry(view["roles"], "review", "worker") for view in (result, result["proposal"]))
-    assert live["why"] == "fallback" and live["strength"] == 55
-    assert proposed["why"] == "inherited from claude-opus-5-5" and proposed["strength"] == 40
+    assert live == proposed
+    assert live["why"] == "inherited from claude-opus-5-5" and live["strength"] == 40
 
 
 @pytest.mark.parametrize("scores", [True, False])
@@ -989,8 +989,8 @@ def test_own_results_count_as_direct_evidence_beside_inherited_ones(capsys):
     replaced = review()
 
     # Assert
-    assert before["borrowed"] == 20 and not roster.priority(before).direct
-    assert some["n"] == 20 and some["borrowed"] == 15 and roster.priority(some).direct
+    assert before["n"] == 20 and before["own"] == [0, 0] and not roster.priority(before).direct
+    assert some["n"] == 20 and some["own"] == [5, 5] and roster.priority(some).direct
     assert some["why"] == "inherited from claude-opus-5-5 + outcomes"
     # With every trial replaced and no scores left to borrow, nothing is inherited.
     assert replaced["n"] == 30 and replaced["why"] == "fallback + outcomes" and roster.priority(replaced).direct
@@ -1002,10 +1002,10 @@ def test_bare_tier_resolves_to_a_release_known_only_from_a_pin(capsys):
     pin_worker("claude-opus-5-6")
 
     # Act
-    row = entry(run_json(capsys)["roles"], "review", "claude")
+    rows = [entry(run_json(capsys, *args)["roles"], "review", "claude") for args in ([], ["refresh"], [])]
 
-    # Assert
-    assert row["model"] == "opus" and row["catalogue"] == "claude-opus-5-6"
+    # Assert: the same in the preview and in the saved roster.
+    assert all(row["model"] == "opus" and row["catalogue"] == "claude-opus-5-6" for row in rows)
 
 
 def test_no_quota_leaves_a_refresh_that_needs_quota_for_later(clock, capsys, monkeypatch):
@@ -1033,6 +1033,108 @@ def test_no_quota_leaves_a_refresh_that_needs_quota_for_later(clock, capsys, mon
     assert probes == [1]
 
 
+@pytest.mark.parametrize("score,evidence", [(20, 0.4), (80, 0.45)])
+def test_thin_scores_of_its_own_end_an_active_inheritance(score, evidence, clock, capsys):
+    # Arrange: the new release is active on what it inherited and 5 wins of its own.
+    old = {OPUS: (100, 1), GPT: (65, 1)}
+    write_scores(review=board(**old))
+    pin_worker("claude-opus-5-6")
+    Router(models={"worker": "claude-opus-5-6"}).adjust("coding:review", "simple", "worker", 5, 5)
+    assert entry(run_json(capsys, "refresh")["roles"], "review", "worker")["strength"] == 80
+
+    # Act: its own scores arrive but stay thin, while Codex does well.
+    write_scores(review=board(**old, **{"claude-opus-5-6": (score, evidence)}))
+    unsaved = roster.live_rows("review", load_pools(), roster.current(preview=True))["worker"]
+    Router().adjust("coding:review", "simple", "codex", 60, 60)
+    live = entry(run_json(capsys)["roles"], "review", "worker")
+    clock[0] += roster.AUTO_AFTER
+    codex = entry(run_json(capsys)["roles"], "review", "codex")
+
+    # Assert: 55 with its own 5 wins out of 5, which is behind Codex even before approval.
+    assert live["strength"] == unsaved["strength"] == 64 and live["inherited"] is None
+    assert live["why"] == "fallback + outcomes" and live["n"] == 5
+    # A good thin score passes nobody new. The bad one drops Opus below other arms, so it needs proof.
+    assert (codex["strength"], codex["n"]) == ((91.25, 60) if score == 80 else (65, 0))
+
+
+@pytest.mark.parametrize("grades", [0, 4])
+def test_live_and_proposed_rows_agree_across_two_new_releases(grades, capsys):
+    # Arrange: 5.6 inherits from 5.5, with or without a few results of its own.
+    write_scores(review=board(**{OPUS: (90, 0.8)}))
+    pin_worker(OPUS)
+    Router(models={"worker": OPUS}).adjust("coding:review", "simple", "worker", 40, 30)
+    run_json(capsys, "refresh")
+    pin_worker("claude-opus-5-6")
+    Router(models={"worker": "claude-opus-5-6"}).adjust("coding:review", "simple", "worker", grades, grades)
+    run_json(capsys, "refresh")
+    run_json(capsys, "apply")
+
+    # Act
+    pin_worker("claude-opus-5-7")
+    live = entry(run_json(capsys)["roles"], "review", "worker")
+    applied = entry(run_json(capsys, "apply")["roles"], "review", "worker")
+
+    # Assert: an untried release is passed over. A tried one keeps what it had borrowed.
+    assert live == applied
+    assert live["inherited"] == ("claude-opus-5-6" if grades else OPUS)
+    assert live["evidence"] == (0.2 if grades else 0.4) and live["n"] == (10 if grades else 20)
+
+
+def test_hashed_identity_keeps_inherited_trials_without_public_scores(capsys):
+    # Arrange
+    settings = Path.home() / ".kimi-code/config.toml"
+    settings.write_text('default_model = "kimi-code/k3.1-pro"')
+    write_scores()
+    Router(models={"kimi": Model("kimi-code/k3.1-pro").ident()}).adjust("coding:review", "simple", "kimi", 40, 40)
+    run_json(capsys, "refresh")
+
+    # Act: the refresh after approval no longer has a row for the old release.
+    settings.write_text('default_model = "kimi-code/k3.2-pro"')
+    views = [run_json(capsys), run_json(capsys, "apply"), run_json(capsys, "refresh")]
+
+    # Assert
+    for view in views:
+        row = entry(view["roles"], "review", "kimi")
+        assert row["why"] == "inherited from k3.1-pro" and row["n"] == 20 and row["strength"] == 72.5
+    assert views[-1]["proposal"] is None
+
+
+def test_bare_tier_drops_the_old_release_as_soon_as_a_pin_names_a_new_one(capsys):
+    # Arrange: the bare name has 10 results of its own.
+    write_scores(review=board(**{OPUS: (100, 1), GPT: (90, 1)}))
+    pin_worker(OPUS)
+    Router().adjust("coding:review", "simple", "claude", 10, 10)
+    run_json(capsys, "refresh")
+
+    # Act
+    pin_worker("claude-opus-5-6")
+    result = run_json(capsys)
+
+    # Assert: half the old evidence, and all of its own results.
+    live = entry(result["roles"], "review", "claude")
+    assert live == entry(result["proposal"]["roles"], "review", "claude")
+    assert live["inherited"] == OPUS and live["n"] == 10 and live["strength"] == pytest.approx(250 / 3)
+    assert result["roles"]["review"][0]["arm"] == "codex"
+    # One arm on its own still knows the release named by another arm's pin.
+    assert model_rank(load_pools()["claude"], "review") == live["rank"]
+
+
+def test_a_changed_score_on_the_old_release_does_not_hold_the_new_one(capsys):
+    # Arrange: thin inherited evidence leads Codex, then the old release is scored lower.
+    write_scores(review=board(**{OPUS: (100, 0.8), GPT: (65, 1)}))
+    pin_worker("claude-opus-5-6")
+    run_json(capsys, "refresh")
+    write_scores(review=board(**{OPUS: (80, 0.8), GPT: (65, 1)}))
+
+    # Act
+    result = run_json(capsys)
+
+    # Assert: the approved order stays for its 48 hours, but nothing blocks it.
+    assert entry(result["roles"], "review", "worker")["strength"] == 70
+    assert "worker" in result["proposal"]["moves"]["review"]
+    assert result["proposal"]["solid"]["review"]
+
+
 @pytest.mark.parametrize("solid", [True, False])
 def test_version_3_file_loads_and_moves_to_a_clock_per_role(solid, clock, capsys):
     # Arrange: a saved file with one verdict, one clock and rows without the inherited field.
@@ -1047,7 +1149,8 @@ def test_version_3_file_loads_and_moves_to_a_clock_per_role(solid, clock, capsys
     state["inputs"][0] = 3
     for rows in [*state["active"].values(), *state["proposal"]["roles"].values()]:
         for row in rows:
-            del row["inherited"]
+            del row["inherited"], row["own"]
+    del state["starts"]
     path.write_text(json.dumps(state))
 
     # Act

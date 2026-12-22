@@ -13,6 +13,7 @@ import os
 import subprocess
 import sys
 import textwrap
+import threading
 from pathlib import Path
 
 import pytest
@@ -63,8 +64,14 @@ QUOTA = {"claude": "critical", "claude-work": "ok", "codex": "ok"}
 
 
 @pytest.fixture
-def repo(tmp_path):
+def repo(tmp_path, monkeypatch):
     """A repo whose checks are committed test scripts; units add the files they test."""
+    monkeypatch.chdir(tmp_path)
+    for name in list(os.environ):
+        if name.startswith("GIT_"):
+            monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     directory = tmp_path / "repo"
     (directory / "tests").mkdir(parents=True)
     for args in (("init", "-b", "main"), ("config", "user.name", "Ultra Test"),
@@ -690,6 +697,52 @@ def test_settle_outside_the_swarm_is_still_refused(repo, fake, monkeypatch):
 
 
 # -- guards --------------------------------------------------------------------
+
+def test_throwaway_worktrees_change_git_metadata_one_at_a_time(repo, fake, monkeypatch):
+    # Arrange: observe the locks supplied by the run, without serializing anything ourselves.
+    write_plan(fake, plan(two_units()))
+    reviewers = threading.Barrier(2, timeout=60)  # only a failure waits this long; a loaded machine needs the room
+    review_locks, phases = {}, {}
+    throwaway, run_git, dispatch = ultra._throwaway, ultra._git, cli._dispatch
+
+    def observe_worktree(repo, path, rev, *, lock):
+        if path.parent.name == "review":
+            review_locks[path] = lock
+            phases[path] = []
+        return throwaway(repo, path, rev, lock=lock)
+
+    def checked_git(cwd, *args):
+        if args[:2] in (("worktree", "add"), ("worktree", "remove")):
+            path = Path(args[3])  # worktree add --detach PATH or worktree remove --force PATH
+            if path in review_locks:
+                assert review_locks[path].locked(), f"unlocked worktree {args[1]} for {path}"
+                phases[path].append(args[1])
+        return run_git(cwd, *args)
+
+    def parallel_dispatch(template, task, *, cwd, **kwargs):
+        if cwd in review_locks:
+            reviewers.wait()
+            phases[cwd].append("review")
+        return dispatch(template, task, cwd=cwd, **kwargs)
+
+    monkeypatch.setattr(ultra, "_throwaway", observe_worktree)
+    monkeypatch.setattr(ultra, "_git", checked_git)
+    monkeypatch.setattr(cli, "_dispatch", parallel_dispatch)
+
+    # Act
+    rc = run_ultra("Create two files", repo=repo, max_parallel=2)
+
+    # Assert: reviews overlapped, shared one lock for Git operations and left no worktrees.
+    _, run_dir = latest_run()
+    alpha, beta = (run_dir / "review" / uid for uid in ("alpha", "beta"))
+    assert not reviewers.broken, "the two reviewers did not reach dispatch together"
+    assert rc == 0
+    assert review_locks[alpha] is review_locks[beta]
+    registered = git(repo, "worktree", "list", "--porcelain")
+    for path in (alpha, beta):
+        assert phases[path] == ["add", "review", "remove"]
+        assert not path.exists() and str(path) not in registered
+
 
 def test_commits_refuse_any_branch_but_the_runs_own(repo, tmp_path):
     # Arrange: a worktree on ultra/x; a model then checks out another branch in it.

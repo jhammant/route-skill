@@ -89,6 +89,7 @@ class Run:
         self.dir = ultra_dir(run_id)
         self.lock = threading.RLock()
         self._arm_slots: dict[str, threading.BoundedSemaphore] = {}
+        self._worktree_lock = threading.Lock()
         self.provider_slots: dict[str, threading.Semaphore] = {}
         self.stopping = threading.Event()
         #: The run's live quota mapping (set by the run once it has one), so a cap can be
@@ -336,15 +337,20 @@ def _dispatch_role(run: Run, role: str, doing: str, arm: str, pools: dict[str, P
 
 
 @contextlib.contextmanager
-def _throwaway(repo: Path, path: Path, rev: str):
-    """A detached worktree that is removed afterwards, whatever happened inside."""
-    added = _git(repo, "worktree", "add", "--detach", str(path), rev)
+def _throwaway(repo: Path, path: Path, rev: str, *, lock):
+    """A detached worktree removed afterwards, with metadata changes serialized per run.
+
+    Git can scan a sibling worktree's commondir while another thread removes it.
+    """
+    with lock:
+        added = _git(repo, "worktree", "add", "--detach", str(path), rev)
     if added.returncode:
         raise RuntimeError(f"could not create worktree at {path}: {added.stderr.strip()}")
     try:
         yield path
     finally:
-        _git(repo, "worktree", "remove", "--force", str(path))
+        with lock:
+            _git(repo, "worktree", "remove", "--force", str(path))
 
 
 class CommitError(RuntimeError):
@@ -481,7 +487,7 @@ def _plan_once(run: Run, planner: str, pools: dict[str, Pool], quota: dict, host
             run.step("planning", f"planner {arm} (attempt {attempt})")
         return arm
 
-    with _throwaway(repo, run.dir / f"plan-{attempt}", base_sha) as worktree:
+    with _throwaway(repo, run.dir / f"plan-{attempt}", base_sha, lock=run._worktree_lock) as worktree:
         planner, rc, text = _dispatch_role(run, "planner", "planning", planner, pools, quota, host, prompt, worktree,
                                            f"plan-{attempt}.log", PLANNER_TIMEOUT, again)
     if planner is None:
@@ -646,7 +652,8 @@ def _review_unit(run: Run, unit: dict, row: dict, pools: dict[str, Pool], quota:
         tried.append(reviewer)
         run.step("reviewing", f"{unit_id} by {reviewer} ({review_independence(author, reviewer, pools)})")
         try:
-            with _throwaway(repo, run.dir / "review" / unit_id, row["branch"]) as review_wt:
+            with _throwaway(repo, run.dir / "review" / unit_id, row["branch"],
+                            lock=run._worktree_lock) as review_wt:
                 # A reviewer at a usage cap has reviewed nothing: the review moves to the next
                 # arm (another family first) and that is not one of the two tries.
                 answered, rc, text = _dispatch_role(

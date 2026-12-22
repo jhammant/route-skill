@@ -6,6 +6,7 @@ from route.ultra_plan import Plan, Unit
 
 
 def test_failed_review_cannot_merge():
+    # Arrange: the worker passed its check, but the reviewer exits unsuccessfully.
     plan = Plan('p', '', 'pytest', [Unit('a', 'task', 'pytest', tier='hard')])
     row = dict(id='a', arm='author', accepted=True, worktree='.', branch='unit-a',
                log='unused', decision_id='d', agent_rc=0)
@@ -24,7 +25,7 @@ def test_failed_review_cannot_merge():
         'swarm_dir': Mock(return_value=Path('/memory/swarm')),
         'unit_diff': Mock(return_value='+changed\n'),
         'review_independence': Mock(return_value='cross-family'),
-        '_throwaway': Mock(side_effect=lambda *a: contextlib.nullcontext(Path('.'))),
+        '_throwaway': Mock(return_value=contextlib.nullcontext(Path('.'))),
         '_dispatch': Mock(return_value=(1, 'provider authentication failed')),
         '_carry_review_tests': Mock(return_value=[]),
         '_fix_unit': Mock(return_value=False),
@@ -32,13 +33,16 @@ def test_failed_review_cannot_merge():
         '_settle': Mock(),
         '_report': Mock(side_effect=lambda *a: a[-2]),
     }
+    # Act
     with patch.multiple(u, **replacements), patch.object(u.Run, 'save'), \
          patch.multiple(u.cli, load_pools=Mock(return_value={}),
                         fetch_quota=Mock(return_value={}), fetch_usage=Mock(return_value={})):
         run = u.Run('repro', 'g', Path('.'), 'HEAD', 'codex')
-        try:
-            rc = u._execute(run, 'g', Path('.'), 'HEAD', 'sha', 'brief', None,
-                            10, 2, False, False, False, 'codex')
-        except (RuntimeError, ValueError):
-            return
-    assert rc != 0, 'A failed reviewer was accepted and merged'
+        rc = u._execute(run, 'g', Path('.'), 'HEAD', 'sha', 'brief', None,
+                        10, 2, False, False, False, 'codex')
+
+    # Assert: even a passing goal check cannot clear a failed review.
+    unit = run.progress['units']['a']
+    assert unit['state'] == 'review failed' and 'reviewer exited 1' in unit['reason']
+    assert replacements['_integrate'].call_args.args[3] == set()
+    assert rc == 1

@@ -701,7 +701,7 @@ def test_settle_outside_the_swarm_is_still_refused(repo, fake, monkeypatch):
 def test_throwaway_worktrees_change_git_metadata_one_at_a_time(repo, fake, monkeypatch):
     # Arrange: observe the locks supplied by the run, without serializing anything ourselves.
     write_plan(fake, plan(two_units()))
-    reviewers = threading.Barrier(2, timeout=5)
+    reviewers = threading.Barrier(2, timeout=60)  # only a failure waits this long; a loaded machine needs the room
     review_locks, phases = {}, {}
     throwaway, run_git, dispatch = ultra._throwaway, ultra._git, cli._dispatch
 

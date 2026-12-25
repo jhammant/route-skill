@@ -28,6 +28,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import time
 
@@ -43,7 +44,7 @@ PHASES = ["Plan", "Build", "Review", "Fix", "Integrate"]
 RUN_PHASE = {"starting": 0, "planning": 0, "assigning": 1, "running": 1, "reviewing": 2, "fixing": 3,
              "integrating": 4, "settling": 5, "done": 5}
 # Unit states a unit only reaches once its worker has built it and its check has passed.
-BUILT = {"accepted", "review failed", "fixing", "fixed", "merged", "unmerged", "conflict", "resolving"}
+BUILT = {"accepted", "review failed", "fixing", "fixed", "open", "merged", "unmerged", "conflict", "resolving"}
 GLYPH = {"done": "✓", "active": "●", "pending": "○", "queued": "○", "failed": "✗", "skipped": "·", "held": "⏸"}
 STYLE = {"done": "green", "active": "bold yellow", "pending": "grey50", "queued": "grey50", "failed": "bold red",
          "skipped": "grey35", "held": "magenta"}
@@ -74,9 +75,94 @@ def state_dir() -> Path:
     return Path(override).expanduser() if override else Path.home() / ".local/state/route"
 
 
-def find_run(run: str | None) -> Path:
+def _alive(pid: int) -> bool:
+    """Whether a process with this pid is there. Signal 0 asks without sending anything."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True     # there, but not ours to signal
+    return True
+
+
+def _is_route(command: str) -> bool:
+    """Whether a command line is route itself: the program, or what its Python runs.
+
+    Only the start of the line is read. A word further along (a file called
+    ultra that something else opened, a folder called route in the
+    environment that follows the command) says nothing about the program.
+    """
+    def named(word: str) -> bool:
+        return word.rsplit("/", 1)[-1] in ("route", "ultra")
+
+    words = command.split()
+    if not words or named(words[0]):
+        return bool(words)
+    if not words[0].rsplit("/", 1)[-1].lower().startswith(("python", "pypy")):
+        return False
+    rest = words[1:]
+    while rest:
+        if rest[0] == "-m":
+            return len(rest) > 1 and rest[1].split(".")[0] == "route"
+        if not rest[0].startswith("-"):
+            return named(rest[0])
+        rest = rest[2 if rest[0] in ("-X", "-W") else 1:]
+    return False
+
+
+def _env_session(pid: int) -> str | None:
+    """CLAUDE_CODE_SESSION_ID from a live route process's environment.
+
+    For a run started by a route that did not yet record its session. The process has
+    to still be route (a pid can be handed to something else after a restart). A run that
+    was killed keeps its unfinished state for good, and every watching window asks about it
+    on every poll: a pid that is gone is answered here, without starting ps.
+    """
+    if not _alive(pid):
+        return None
+    try:
+        if sys.platform.startswith("linux"):
+            text = " ".join(Path(f"/proc/{pid}/{name}").read_bytes().decode(errors="replace").replace("\0", " ")
+                            for name in ("cmdline", "environ"))
+        else:
+            text = subprocess.run(["ps", "eww", "-o", "command=", "-p", str(pid)], capture_output=True,
+                                  text=True, errors="replace", timeout=5).stdout
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if not _is_route(text):
+        return None
+    found = re.search(r"(?:^|\s)CLAUDE_CODE_SESSION_ID=([\w-]+)", text)
+    return found.group(1) if found else None
+
+
+def run_session(run_dir: Path) -> str | None:
+    """The Claude Code session that started a run: as route recorded it, else read from
+    route's process while an unfinished run's is still there; None when neither says."""
+    try:
+        p = json.loads((run_dir / "progress.json").read_text(encoding="utf-8"))
+        if p.get("session"):
+            return str(p["session"])
+        pid = p.get("pid")
+        if p.get("state") in FINISHED or not isinstance(pid, int) or pid <= 0:
+            return None
+    except (OSError, ValueError, AttributeError):
+        return None
+    return _env_session(pid)
+
+
+def find_run(run: str | None, session: str | None = None) -> Path:
+    """The run to show: the named one, else the latest. With ``session``, only that session's runs count."""
+    if session is not None and not session.strip():
+        # An unset variable in --session "$VAR". Taken as no filter, it would show another window's run.
+        raise SystemExit("ultra-progress: --session is empty: this session's id is not known. Name the run, "
+                         "or leave --session out for the latest run of any session")
     root = state_dir() / "ultra"
     runs = [p for p in root.iterdir() if (p / "progress.json").is_file()] if root.is_dir() else []
+    if session:
+        runs = [p for p in runs if run_session(p) == session]
+        if not runs:
+            raise SystemExit(f"ultra-progress: no /ultra runs under {root} started by session {session}")
     if run:
         hits = [p for p in runs if p.name == run] or [p for p in runs if p.name.startswith(run)]
         if len(hits) != 1:
@@ -351,7 +437,7 @@ def _stage_seen(progress: dict, key: str) -> bool:
     if key == "build":
         return bool(progress.get("swarm_dir")) or (state_dir() / "swarms" / progress.get("run_id", "-")).is_dir()
     if key == "review":
-        return bool(states & {"accepted", "review failed", "fixing", "fixed", "merged", "unmerged", "conflict"})
+        return bool(states & {"accepted", "review failed", "fixing", "fixed", "open", "merged", "unmerged", "conflict"})
     if key == "integrate":
         return bool(progress.get("integration")) or bool(states & {"merged", "unmerged", "conflict", "resolving"})
     if key == "settle":
@@ -421,6 +507,15 @@ def unit_lane(unit: dict, swarm_unit: dict, progress: dict) -> tuple[list[tuple[
     elif pstate == "fixed":
         upto("merge", "pending")
         note = f"fixed after {unit.get('fix_passes', 1)} pass(es)"
+        if unit.get("outstanding"):
+            note = f"kept after {unit.get('fix_passes', 0)} pass(es): {reason}"
+    elif pstate == "open":
+        # Its check passes, but a medium or high finding is left: route keeps it off the result.
+        upto("fix", "failed")
+        held = progress.get("open") or {}
+        where = ("kept on its own branch (it did not merge onto the open branch)"
+                 if unit.get("id") in (held.get("unmerged") or []) else "kept on the open branch")
+        note = f"{where}: {reason}" if reason else where
     elif pstate == "failed":
         if unit.get("fix_passes"):
             upto("fix", "failed")
@@ -436,7 +531,7 @@ def unit_lane(unit: dict, swarm_unit: dict, progress: dict) -> tuple[list[tuple[
         upto("merge", "done")
         if not unit.get("fix_passes"):
             cells["fix"] = "skipped"
-        note = "merged"
+        note = f"merged, {reason}" if unit.get("outstanding") and reason else "merged"
     elif pstate in ("unmerged", "conflict"):
         upto("merge", "failed")
         note = f"{pstate}: {reason}" if reason else pstate
@@ -931,8 +1026,10 @@ def build_phases(m: dict) -> list[dict]:
                 idle = _log_done(a.get("log"))
                 st, note = "active", "re-running the check and repros" if idle else f"pass {n}: " + (
                     plural(len(confirmed), "confirmed bug") if confirmed else "failing check")
-            elif pstate == "failed":
+            elif pstate in ("failed", "open"):
                 st, note = "failed", reason or "unresolved"
+            elif u["unit"].get("outstanding"):
+                st, note = "done", reason or "findings left open"
             else:
                 st, note = "done", "fixed"
             add("Fix", f"{uid} · fixer" + (f" #{n}" if len(fixers) > 1 else ""), uid, "fixer", a.get("arm"), st, a, note,
@@ -1232,6 +1329,8 @@ def narrate(m: dict, limit: int = 12) -> list[str]:
         passes = f"{n} fix pass{'es' if n > 1 else ''}"
         if a["state"] == "done" and a["note"] == "fixed":
             add(3, ended(a), f"{uid} fixed after {passes}")
+        elif a["state"] == "done" and a["note"].endswith("left open"):
+            add(3, ended(a), f"{uid} kept after {passes}: {a['note']}")
         elif a["state"] == "failed":
             add(3, ended(a), f"{uid} still failing after {passes}: {a['note']}")
     integration = p.get("integration") or {}
@@ -1246,6 +1345,9 @@ def narrate(m: dict, limit: int = 12) -> list[str]:
                 add(4, None, f"{uid} merged")
             elif ustate in ("conflict", "unmerged"):
                 add(4, None, f"{uid} not merged: {u['unit'].get('reason') or ustate}")
+    held = p.get("open") or {}
+    if held.get("branch"):
+        add(4, None, f"{', '.join(held.get('merged') or []) or 'no units'} kept on {held['branch']}: findings still open")
     integrator = next((a for a in by_phase["Integrate"] if a["role"] == "integrator"), None)
     if integrator:
         add(4, None, f"goal check failed; {integrator['model'] or '?'} making it pass")
@@ -1402,7 +1504,8 @@ def to_json(model_: dict) -> dict:
     goal = " ".join(str(p.get("goal", "")).split())
     updated = parse_time(p.get("updated_at"))
     return {
-        "run": model_["run"].name, "state": p.get("state"), "step": p.get("step") or "", "finished": model_["finished"],
+        "run": model_["run"].name, "session": run_session(model_["run"]),
+        "state": p.get("state"), "step": p.get("step") or "", "finished": model_["finished"],
         "exit_code": p.get("exit_code"), "elapsed": span(p.get("started_at"), p.get("finished_at")),
         "updated_secs": int((now() - updated).total_seconds()) if updated else None,
         "goal": goal.split(". ", 1)[0].rstrip(".") + "." if goal else "",
@@ -1665,11 +1768,12 @@ def main(argv=None) -> int:
     mode.add_argument("--once", action="store_true", help="print one snapshot and exit")
     mode.add_argument("--watch", action="store_true", help="live view until Ctrl-C")
     mode.add_argument("--json", action="store_true", help="print the dashboard's data as JSON (for the ultra-watch mod)")
+    parser.add_argument("--session", help="only runs this Claude Code session started (the ultra-watch mod passes its own)")
     parser.add_argument("--interval", type=float, default=1.0)
     parser.add_argument("--width", type=int, default=0, help="snapshot width (default: terminal, or 120)")
     parser.add_argument("--no-color", action="store_true")
     args = parser.parse_args(argv)
-    run_dir = find_run(args.run)
+    run_dir = find_run(args.run, args.session)
     if args.json:
         print(json.dumps(to_json(collect(run_dir)), separators=(",", ":")))
         return 0

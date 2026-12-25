@@ -1155,7 +1155,7 @@ def run_research(question: str, *, repo: str | Path | None = None, context: str 
     if repo_path is not None and not repo_path.is_dir():
         print(f"route ultra --research: --repo {repo_path} is not a directory", file=sys.stderr)
         return 2
-    run = ultra.Run(ultra.new_run_id(question), question, repo_path or Path.cwd(), "", host)
+    run = ultra.Run(ultra.new_run_id(question), question, repo_path or Path.cwd(), "", host, session)
     run.progress["mode"] = "research"
     try:
         run.dir.mkdir(parents=True, mode=0o700)

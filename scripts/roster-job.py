@@ -9,6 +9,10 @@ change or a new-model candidate it has not reported before) and always when the
 scan or refresh fails or falls back, so a silent failure cannot hide for a week
 the way model-check's did (7-13 Dec). A scan failure does not stop the refresh.
 Counts and names only; never task text.
+
+It also says, once per change, when an installed skill (/route, /auto, /ultra,
+/ultra-progress) no longer matches the checkout the route command was installed
+from: sessions would then be following instructions the tool has moved on from.
 """
 from __future__ import annotations
 
@@ -18,6 +22,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import unquote, urlparse
 
 ROUTE = os.environ.get("ROUTE_BIN", str(Path.home() / ".local/bin/route"))
 NOTIFY = os.environ.get("NOTIFY_BIN", str(Path.home() / "dev/utilities/notify/bin/notify"))
@@ -25,14 +30,85 @@ STATE = Path(os.environ.get("ROUTE_STATE_DIR", Path.home() / ".local/state/route
 SEEN = STATE / "roster-notified.json"
 SCORES = Path.home() / ".local/state/modelcheck/scores.json"
 STALE_SCORES_DAYS = 3
+SKILLS = Path(os.environ.get("CLAUDE_CONFIG_DIR", Path.home() / ".claude")) / "skills"
+SKILLS_SEEN = STATE / "skills-notified.json"
+#: Installed skill name -> its folder in the checkout, and the files a session reads from it.
+SKILL_FILES = {
+    "route": ("skill", ("SKILL.md",)),
+    "auto": ("skill-auto", ("SKILL.md",)),
+    "ultra": ("skill-ultra", ("SKILL.md",)),
+    "ultra-progress": ("skill-ultra-progress", ("SKILL.md", "ultra_progress.py")),
+}
 
 
-def notify(text: str) -> None:
+def notify(text: str) -> bool:
+    """Send one line; True only when it was really delivered (not a dry run, and the command exited 0)."""
     text = " ".join(text.split())[:300]
     if os.environ.get("ROSTER_JOB_DRY_RUN") == "1":
         print(f"[dry-run notify] {text}")
-        return
-    subprocess.run([NOTIFY, text], check=False, timeout=60)
+        return False
+    return subprocess.run([NOTIFY, text], check=False, timeout=60).returncode == 0
+
+
+def installed_from(route: str) -> Path | None:
+    """The checkout the route command was installed from, when it was installed from a local folder.
+
+    pip records the source next to the installed package (direct_url.json). An
+    install from a git URL or an index has no checkout to compare with: None.
+    """
+    try:
+        venv = Path(route).resolve().parents[1]
+        [record] = venv.glob("lib/python*/site-packages/route_skill-*.dist-info/direct_url.json")
+        source = urlparse(json.loads(record.read_text(encoding="utf-8"))["url"])
+    except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError):
+        return None
+    if source.scheme != "file":
+        return None
+    checkout = Path(unquote(source.path))
+    return checkout if checkout.is_dir() else None
+
+
+def stale_skills(checkout: Path, skills: Path) -> list[str]:
+    """Installed skills whose files differ from the checkout's; a skill that is not installed is not stale.
+
+    A link that points nowhere is installed and broken, which is as stale as it gets.
+    """
+    stale = []
+    for name, (folder, files) in SKILL_FILES.items():
+        if not (skills / name).exists() and not (skills / name).is_symlink():
+            continue
+        for file in files:
+            try:
+                same = (skills / name / file).read_bytes() == (checkout / folder / file).read_bytes()
+            except OSError:
+                same = False
+            if not same:
+                stale.append(name)
+                break
+    return stale
+
+
+def check_skills() -> None:
+    """One notify line when the installed skills stop matching the installed tool; never an error."""
+    try:
+        checkout = installed_from(ROUTE)
+        if checkout is None:
+            return
+        stale = stale_skills(checkout, SKILLS)
+        seen = json.loads(SKILLS_SEEN.read_text()) if SKILLS_SEEN.exists() else {}
+        if seen.get("stale") == stale:
+            return
+        if stale and not notify(
+                "route skills: " + ", ".join(f"/{name}" for name in stale)
+                + (" no longer matches" if len(stale) == 1 else " no longer match")
+                + f" the route command (installed from {checkout}) - run scripts/switch-install.sh there"):
+            return  # not delivered: say it again on the next run
+        SKILLS_SEEN.parent.mkdir(parents=True, exist_ok=True)
+        tmp = SKILLS_SEEN.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"stale": stale}))
+        tmp.replace(SKILLS_SEEN)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
 
 
 def scan_taste() -> None:
@@ -52,6 +128,7 @@ def scan_taste() -> None:
 
 
 def main() -> int:
+    check_skills()
     scan_taste()
     try:
         proc = subprocess.run([ROUTE, "roster", "refresh", "--json"], capture_output=True, text=True, timeout=300)

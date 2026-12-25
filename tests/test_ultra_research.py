@@ -504,6 +504,16 @@ def test_explicit_repo_is_watched_with_git_status(fake, tmp_path):
     assert Path(alpha[4]) == repo.resolve()
 
 
+def test_research_run_records_the_claude_code_session_that_started_it(fake):
+    # Arrange
+    write_plan(fake, three_parts())
+    # Act
+    rc = run_research(QUESTION, plan_only=True, host="claude", session="sess-a")
+    # Assert: a finished run has no live process to ask, so the window that started it finds it by this
+    [run_dir] = list((state_dir() / "ultra").glob("*/"))
+    assert rc == 0 and json.loads((run_dir / "progress.json").read_text())["session"] == "sess-a"
+
+
 def test_plan_only_writes_the_plan_and_dispatches_nothing(fake, capsys):
     write_plan(fake, three_parts())
 

@@ -2,6 +2,7 @@
 import importlib.util
 import json
 import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -77,6 +78,22 @@ def test_merged_and_conflict():
     assert conflict["merge"] == "failed" and "app.py" in note
 
 
+def test_unit_kept_with_findings_left():
+    # A unit merged with low findings left says so; one with a worse finding is shown off the result.
+    merged, note = lane({"state": "merged", "fix_passes": 2, "outstanding": [{"severity": "low"}],
+                         "reason": "1 low finding left open"}, state="failed")
+    assert merged["merge"] == "done" and note == "merged, 1 low finding left open"
+    kept, note = lane({"state": "open", "fix_passes": 2, "reason": "1 confirmed finding(s) remain (1 high)"},
+                      state="failed")
+    assert kept["fix"] == "failed" and kept["merge"] == "skipped"
+    assert note == "kept on the open branch: 1 confirmed finding(s) remain (1 high)"
+    apart, note = lane({"state": "open", "fix_passes": 2, "reason": "1 confirmed finding(s) remain (1 high)"},
+                       state="failed", open={"branch": "ultra/r-open", "merged": [], "unmerged": ["u1"]})
+    assert apart["fix"] == "failed"
+    assert note == ("kept on its own branch (it did not merge onto the open branch): "
+                    "1 confirmed finding(s) remain (1 high)")
+
+
 def test_held_unit():
     cells, note = lane({"state": "held", "reason": "no usable model has quota"})
     assert set(cells.values()) == {"held"} and "quota" in note
@@ -141,6 +158,130 @@ def test_unknown_run_prefix_exits(tmp_path, monkeypatch):
     (tmp_path / "ultra" / "a-1" / "progress.json").write_text("{}", encoding="utf-8")
     with pytest.raises(SystemExit):
         up.find_run("zzz")
+
+
+def _bare_run(root, name, session=None, mtime=None):
+    run = root / "ultra" / name
+    run.mkdir(parents=True)
+    progress = {"run_id": name, "goal": "g", "state": "running", "units": {}}
+    if session:
+        progress["session"] = session
+    (run / "progress.json").write_text(json.dumps(progress), encoding="utf-8")
+    if mtime:
+        os.utime(run / "progress.json", (mtime, mtime))
+    return run
+
+
+def test_session_filter_picks_that_sessions_latest_run_not_the_latest_of_all(tmp_path, monkeypatch):
+    # Arrange: this window's two runs, then a newer run from another window and one with no session
+    monkeypatch.setenv("ROUTE_STATE_DIR", str(tmp_path))
+    _bare_run(tmp_path, "mine-old", "sess-a", 1000)
+    mine = _bare_run(tmp_path, "mine-new", "sess-a", 2000)
+    other = _bare_run(tmp_path, "other-window", "sess-b", 3000)
+    _bare_run(tmp_path, "from-a-terminal", None, 2500)
+    # Act / Assert
+    assert up.find_run(None, "sess-a") == mine
+    assert up.find_run(None) == other
+    assert up.find_run("mine-o", "sess-a").name == "mine-old"
+    with pytest.raises(SystemExit):
+        up.find_run("other", "sess-a")
+
+
+def test_session_with_no_runs_reads_as_no_runs(tmp_path, monkeypatch):
+    # Arrange
+    monkeypatch.setenv("ROUTE_STATE_DIR", str(tmp_path))
+    _bare_run(tmp_path, "other-window", "sess-b")
+    # Act
+    with pytest.raises(SystemExit) as exc:
+        up.find_run(None, "sess-a")
+    # Assert: worded so ultra-watch reads it as "nothing to show", not an error
+    assert "no /ultra runs" in str(exc.value)
+
+
+@pytest.mark.parametrize("empty", ["", "  "])
+def test_an_empty_session_is_refused_and_never_means_every_session(tmp_path, monkeypatch, empty):
+    # Arrange: the documented command passes "$CLAUDE_CODE_SESSION_ID", which is not set in Codex
+    monkeypatch.setenv("ROUTE_STATE_DIR", str(tmp_path))
+    _bare_run(tmp_path, "other-window", "sess-b")
+    # Act
+    with pytest.raises(SystemExit) as exc:
+        up.main(["--json", "--session", empty])
+    # Assert: it says what to do instead of showing another window's run
+    assert "--session is empty" in str(exc.value) and "other-window" not in str(exc.value)
+
+
+def test_unrecorded_session_is_read_from_the_live_route_process_only(tmp_path, monkeypatch):
+    # Arrange: a run from a route too old to record its session, still running as pid 4242,
+    # and a finished one whose pid is never looked up
+    monkeypatch.setenv("ROUTE_STATE_DIR", str(tmp_path))
+    live = _bare_run(tmp_path, "live", None, 2000)
+    (live / "progress.json").write_text(json.dumps({"run_id": "live", "state": "running", "pid": 4242, "units": {}}), encoding="utf-8")
+    done = _bare_run(tmp_path, "done", None, 3000)
+    (done / "progress.json").write_text(json.dumps({"run_id": "done", "state": "done", "pid": 4243, "units": {}}), encoding="utf-8")
+    asked = []
+
+    def fake_env(pid):
+        asked.append(pid)
+        return "sess-a"
+
+    monkeypatch.setattr(up, "_env_session", fake_env)
+    # Act / Assert
+    assert up.find_run(None, "sess-a") == live
+    assert asked == [4242]
+    with pytest.raises(SystemExit):
+        up.find_run(None, "sess-b")
+
+
+def test_env_session_ignores_a_process_that_is_not_route(monkeypatch):
+    # Arrange: ps answers with a command line and its environment
+    class Done:
+        def __init__(self, stdout):
+            self.stdout = stdout
+
+    monkeypatch.setattr(up.sys, "platform", "darwin")
+    monkeypatch.setattr(up, "_alive", lambda pid: True)
+    answers = {1: "/x/bin/python /x/bin/route ultra goal HOME=/h CLAUDE_CODE_SESSION_ID=sess-a TERM=xterm",
+               2: "/bin/zsh -l HOME=/h CLAUDE_CODE_SESSION_ID=sess-b",
+               3: "/x/bin/route ultra goal HOME=/h", 4: "",
+               # a shell that only sits in a folder, or has a PATH, with "route" in its name
+               5: "/bin/zsh -l PWD=/src/route-skill PATH=/src/route-skill/bin CLAUDE_CODE_SESSION_ID=sess-c",
+               6: "/x/bin/python -m route.cli ultra goal CLAUDE_CODE_SESSION_ID=sess-d",
+               7: "/x/bin/python /x/bin/ultra goal CLAUDE_CODE_SESSION_ID=sess-e",
+               # a folder or a file that is called exactly route or ultra, and another python program
+               8: "zsh PWD=/src/route CLAUDE_CODE_SESSION_ID=sess-f",
+               9: "less /work/ultra CLAUDE_CODE_SESSION_ID=sess-g",
+               10: "/x/bin/python -X dev /x/bin/other.py --config /etc/route CLAUDE_CODE_SESSION_ID=sess-h",
+               11: "/x/bin/python3.12 -X dev -m route ultra goal CLAUDE_CODE_SESSION_ID=sess-i"}
+    monkeypatch.setattr(up.subprocess, "run", lambda argv, **kw: Done(answers[int(argv[-1])]))
+    # Act / Assert
+    assert [up._env_session(pid) for pid in range(1, 12)] == [
+        "sess-a", None, None, None, None, "sess-d", "sess-e", None, None, None, "sess-i"]
+
+
+def test_env_session_never_starts_ps_for_a_process_that_is_gone(monkeypatch):
+    # Arrange: a pid nothing runs under (a child that has exited and been reaped), and a ps that must not be started
+    import subprocess
+    child = subprocess.Popen([sys.executable, "-c", "pass"])
+    child.wait()
+    started = []
+    monkeypatch.setattr(up.sys, "platform", "darwin")
+    monkeypatch.setattr(up.subprocess, "run", lambda argv, **kw: started.append(argv))
+    # Act
+    found = up._env_session(child.pid)
+    # Assert
+    assert found is None
+    assert started == []
+    assert up._alive(os.getpid()) is True
+
+
+def test_json_names_the_session_that_started_the_run(tmp_path, monkeypatch):
+    # Arrange
+    monkeypatch.setenv("ROUTE_STATE_DIR", str(tmp_path))
+    _bare_run(tmp_path, "mine", "sess-a")
+    # Act
+    out = up.to_json(up.collect(up.find_run(None, "sess-a")))
+    # Assert
+    assert out["session"] == "sess-a"
 
 
 # ------------------------------------------------------------------ workflow view: totals, phases, log
@@ -352,6 +493,31 @@ def test_finished_run_has_no_queued_agents_and_says_where_it_merged(tmp_path, mo
     assert m["phases"][4]["summary"] == "2/2 merged · goal check passed"
     assert len(m["log"]) == 12   # capped: the oldest lines (the plan, u1 starting) have rolled off
     assert m["log"][-4:] == ["u1 merged", "u2 merged", "goal check passed", f"run finished: 2/2 merged on ultra/{RUN_ID}"]
+
+
+def test_finished_run_says_which_units_were_kept_with_findings_left(tmp_path, monkeypatch):
+    # Arrange: u1 merged with a low finding left; u2 passes its check but has a high one, so it is on the open branch
+    review = {"reviewer": "codex", "findings": 1, "confirmed": [BUG]}
+    write_run(tmp_path, monkeypatch, {
+        "state": "failed", "exit_code": 1, "finished_at": "2026-11-06T23:00:00Z",
+        "integration": {"branch": f"ultra/{RUN_ID}", "goal_check_passed": True, "goal_check_rc": 0},
+        "open": {"branch": f"ultra/{RUN_ID}-open", "merged": ["u2"], "unmerged": []},
+        "units": {"u1": unit("u1", "merged", fix_passes=2, fixers=["codex", "claude-work"], review=review,
+                             outstanding=[BUG], reason="1 low finding left open"),
+                  "u2": unit("u2", "open", fix_passes=2, fixers=["codex", "claude-work"], review=review,
+                             outstanding=[BUG], reason="1 confirmed finding(s) remain (1 high)")}},
+        [{"id": "u1", "state": "accepted"}, {"id": "u2", "state": "accepted"}],
+        logs={"review-u1-1.log": "v", "review-u2-1.log": "v", "fix-u1-1.log": "done", "fix-u1-2.log": "done",
+              "fix-u2-1.log": "done", "fix-u2-2.log": "done"})
+    # Act
+    m = up.collect(up.find_run(None))
+    # Assert
+    fix = agents(m["phases"][3])
+    assert (fix["u1 · fixer #2"]["state"], fix["u1 · fixer #2"]["note"]) == ("done", "1 low finding left open")
+    assert (fix["u2 · fixer #2"]["state"], fix["u2 · fixer #2"]["note"]) == (
+        "failed", "1 confirmed finding(s) remain (1 high)")
+    assert "u1 kept after 2 fix passes: 1 low finding left open" in m["log"]
+    assert f"u2 kept on ultra/{RUN_ID}-open: findings still open" in m["log"]
 
 
 def test_cancelled_run_marks_working_agents_failed_and_skips_the_rest(tmp_path, monkeypatch):

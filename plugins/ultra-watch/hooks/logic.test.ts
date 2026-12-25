@@ -2,8 +2,9 @@ import { expect, test } from 'claude-code/testing'
 
 import type { UltraAgent, UltraModel, UltraPhase, UltraPhaseAgent, UltraUnit } from '../types'
 import {
-  classify, columns, diff, etimeSecs, FIND, folded, goneFromPs, humanTokens, isLive, isRunEnd, isShown, isStopped, MISSING_TOOL,
-  MISSING_UV, parseIso, parseTokens, pollArgv, progressPath, runProcess, shortElapsed, STALE_SECS, statusText, view,
+  classify, columns, diff, etimeSecs, FIND, folded, goneFromPs, humanTokens, idleSkip, isLive, isRunEnd, isShown, isStopped,
+  MISSING_TOOL, MISSING_UV, OLD_TOOL, parseIso, parseTokens, pollArgv, progressPath, runProcess, sessionArg, SETTLE_POLLS,
+  shortElapsed, STALE_SECS, statusText, ultraDir, view,
 } from './logic'
 
 function unit(id: string, state: string, cells: string[], extra: Partial<UltraUnit> = {}): UltraUnit {
@@ -157,6 +158,24 @@ test('the run\'s progress.json is found where ultra-progress looks, and names ro
   expect(parseIso('2026-11-06T23:00:00+01:00')).toBe(Date.UTC(2026, 10, 6, 22, 0, 0))
 })
 
+test('an idle poll is skipped only when nothing is shown and nothing changed since the last one', () => {
+  // Arrange: the stamp the last settled poll left
+  const quiet = '1000:'
+  // Act / Assert: unchanged and nothing shown skips; a run on the status line, no settled poll yet or no stamp never does
+  expect(idleSkip(quiet, quiet, 0, false)).toEqual({ skip: true, settle: 0 })
+  expect(idleSkip(quiet, quiet, 0, true)).toEqual({ skip: false, settle: 0 })
+  expect(idleSkip(quiet, null, 0, false)).toEqual({ skip: false, settle: 0 })
+  expect(idleSkip('', '', 0, false)).toEqual({ skip: false, settle: 0 })
+  // a change polls now and owes SETTLE_POLLS more, which then run down to quiet
+  expect(idleSkip('2000:', quiet, 0, false)).toEqual({ skip: false, settle: SETTLE_POLLS })
+  expect(idleSkip('2000:', '2000:', 2, false)).toEqual({ skip: false, settle: 1 })
+  expect(idleSkip('2000:', '2000:', 1, false)).toEqual({ skip: false, settle: 0 })
+  expect(idleSkip('2000:', '2000:', 0, false)).toEqual({ skip: true, settle: 0 })
+  expect(ultraDir({ HOME: '/h' })).toBe('/h/.local/state/route/ultra')
+  expect(ultraDir({ HOME: '/h', ROUTE_STATE_DIR: '~/st/' })).toBe('/h/st/ultra')
+  expect(ultraDir({})).toBe(null)
+})
+
 // ------------------------------------------------------------------ the workflow view
 
 test('the derived view queues a reviewer per unit and a fixer per unit with confirmed bugs', () => {
@@ -266,6 +285,16 @@ test('a failed unit says why', () => {
   const d = diff(seen, run([unit('a', 'failed', ['done', 'done', 'done', 'failed'], { note: 'unresolved after fix passes' })]))
   // Assert
   expect(d.toasts).toEqual(['ULTRA a: failed — unresolved after fix passes'])
+})
+
+test('a unit kept off the result with findings left says why', () => {
+  // Arrange
+  const { seen } = diff({}, run([unit('a', 'fixing', ['done', 'done', 'done', 'active'], { note: 'fix pass 2' })]))
+  // Act
+  const d = diff(seen, run([unit('a', 'open', ['done', 'done', 'done', 'failed'],
+    { note: 'kept on the open branch: 1 confirmed finding(s) remain (1 high)' })]))
+  // Assert
+  expect(d.toasts).toEqual(['ULTRA a: open — kept on the open branch: 1 confirmed finding(s) remain (1 high)'])
 })
 
 test('with a narrator log, toasts use its lines for the same events', () => {
@@ -403,10 +432,41 @@ test('a poll looks on PATH, in the checkout, in the plugin\'s own copy, then in 
   const argv = pollArgv('/p/ultra-watch', false)
   const at = places.map(p => FIND.indexOf(p))
   // Assert: in that order, the plugins root honouring CLAUDE_CODE_PLUGIN_CACHE_DIR and CLAUDE_CONFIG_DIR
-  expect(argv).toEqual(['/bin/sh', '-c', FIND, 'ultra-watch', '/p/ultra-watch', 'offline'])
+  expect(argv).toEqual(['/bin/sh', '-c', FIND, 'ultra-watch', '/p/ultra-watch', 'offline', ''])
   expect(at.every((n, i) => n > 0 && (i === 0 || n > (at[i - 1] ?? 0)))).toBe(true)
   expect(FIND).toContain('plugins="${CLAUDE_CODE_PLUGIN_CACHE_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/plugins}"')
   expect(FIND).not.toContain('"$HOME/.claude/plugins/marketplaces')
+})
+
+test('a poll asks only for the window\'s own session\'s runs, and never hands the shell an odd id', () => {
+  // Arrange
+  const id = '2e075639-3134-44a2-9f17-5546a394b2f9'
+  // Act
+  const mine = pollArgv('/p/ultra-watch', false, id)
+  const odd = pollArgv('/p/ultra-watch', false, 'x"; rm -rf ~ #')
+  // Assert: the id is $3, passed on as --session only when there is one
+  expect(mine[mine.length - 1]).toBe(id)
+  expect(odd[odd.length - 1]).toBe('')
+  expect(sessionArg(undefined)).toBe('')
+  expect(FIND).toContain('--json ${3:+--session "$3"}')
+})
+
+test('an ultra-progress too old to filter by session says so instead of showing every window\'s run', () => {
+  // Arrange
+  const res = (exitCode: number, stdout: string, stderr = '') => ({ exitCode, stdout, stderr })
+  const stderr = 'usage: ultra-progress [-h] [run]\nultra-progress: error: unrecognized arguments: --session abc'
+  // Act
+  const got = classify(res(2, '', stderr))
+  // Assert
+  expect(got).toEqual({ kind: 'missing', why: OLD_TOOL })
+})
+
+test('a window with no run of its own reads as no run', () => {
+  // Arrange
+  const res = (exitCode: number, stdout: string, stderr = '') => ({ exitCode, stdout, stderr })
+  const stderr = 'ultra-progress: no /ultra runs under /x/ultra started by session abc'
+  // Act / Assert
+  expect(classify(res(1, '', stderr)).kind).toBe('none')
 })
 
 test('a poll result is a run, no run, a cache miss offline, a missing tool or an error', () => {

@@ -897,6 +897,16 @@ def test_plan_only_writes_the_plan_and_dispatches_nothing(fake, capsys):
     assert not (run_dir / "summary.md").exists() and not (run_dir / "research-mcp.json").exists()
 
 
+def test_team_run_records_the_claude_code_session_that_started_it(fake):
+    # Arrange
+    write_layouts()
+    # Act
+    rc = run_team(QUESTION, layout="site-check", urls=(URL,), plan_only=True, host="claude", session="sess-a")
+    # Assert: a finished run has no live process to ask, so the window that started it finds it by this
+    [run_dir] = list((state_dir() / "ultra").glob("*/"))
+    assert rc == 0 and json.loads((run_dir / "progress.json").read_text())["session"] == "sess-a"
+
+
 def test_plan_only_json_prints_the_team(fake, capsys):
     write_layouts()
 

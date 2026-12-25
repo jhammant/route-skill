@@ -2,7 +2,7 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
 import type { UltraAgent, UltraModel, UltraPhaseAgent } from '../types'
-import { PS } from './logic'
+import { PS, SETTLE_POLLS } from './logic'
 
 const SURFACES = ['terminal', 'desktop'] as const
 
@@ -61,16 +61,18 @@ const GONE = { exitCode: 1, stdout: '' }
 
 /**
  * The world beneath the plugin: ultra-progress answering `snapshot`, route's progress.json
- * (pid 4242, started an hour before the clock) under HOME=/h, ps answering `ps`, and the
- * display calls and polls recorded.
+ * (pid 4242, started an hour before the clock) under HOME=/h, ps answering `ps`, the window's
+ * session id (null: it cannot be read), and the display calls and polls recorded. `poll`
+ * answers instead of `snapshot` when the answer depends on whose runs are asked for.
  */
-function world(on: On, snapshot: UltraModel | null, said: Said, ps: { exitCode: number; stdout: string } = ALIVE) {
+function world(on: On, snapshot: UltraModel | null, said: Said, ps: { exitCode: number; stdout: string } = ALIVE,
+  session: string | null = 'sess-a', poll?: (whose: string) => Promise<{ exitCode: number; stdout: string; stderr: string }>) {
   const now = Date.UTC(2026, 10, 7, 0, 0, 0)
   const clock = mock.clock(on, { now })
   on('process.run', async ($, e) => {
     const isPs = e.argv[2] === PS
     if (!isPs) said.polls += 1
-    const r = isPs ? { ...ps, stderr: '' } : {
+    const r = isPs ? { ...ps, stderr: '' } : poll ? await poll(e.argv.at(-1) ?? '') : {
       exitCode: snapshot ? 0 : 1, stdout: snapshot ? JSON.stringify(snapshot) : '',
       stderr: snapshot ? '' : 'ultra-progress: no /ultra runs under /x/ultra',
     }
@@ -91,8 +93,97 @@ function world(on: On, snapshot: UltraModel | null, said: Said, ps: { exitCode: 
     return { value: undefined }
   })
   on('session.start', async ($, e) => ({ cwd: e.cwd }))
+  on('session.id', async () => (session === null ? { deny: 'no session' } : { value: session }))
   on('ui.open', async () => ({ value: { isPlaced: true as const } }))
   return clock
+}
+
+test('a poll asks ultra-progress for this session\'s runs only, so another window\'s run never shows here', async ($, on) => {
+  // Arrange: record what each poll runs; nothing was started from this window
+  const polls: (readonly string[])[] = []
+  const clock = mock.clock(on, { now: Date.UTC(2026, 10, 7, 0, 0, 0) })
+  on('process.run', async (_$, e) => {
+    if (e.argv[2] !== PS) polls.push(e.argv)
+    return { value: { exitCode: 1, stdout: '', stderr: 'ultra-progress: no /ultra runs under /x/ultra started by session s',
+      isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  on('env.get', async () => ({ value: undefined }))
+  on('command.register', async (_$, e) => ({ value: { command: e.name } }))
+  const status: (string | undefined)[] = []
+  on('ui.status', async (_$, e) => {
+    status.push(e.text)
+    return { value: undefined }
+  })
+  on('session.start', async (_$, e) => ({ cwd: e.cwd }))
+  on('session.id', async () => ({ value: 'sess-a' }))
+  // Act
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  await clock.settle()
+  // Assert: the session id is the poll's last argument, and the status line stays empty
+  expect(polls.length).toBeGreaterThan(0)
+  expect(polls[0]?.at(-1)).toBe('sess-a')
+  expect(status.filter(Boolean)).toEqual([])
+})
+
+for (const how of ['fails', 'is still running'] as const) {
+  test(`/ultra-watch mine drops the other window's run when a poll ${how}`, async ($, on) => {
+    // Arrange: only "all" finds a run. Later polls fail, or one asked for "all" answers late.
+    const said: Said = { status: [], toasts: [], polls: 0 }
+    let broken = false
+    let hold: Promise<void> | null = null
+    let release = () => {}
+    const clock = world(on, NEWER, said, ALIVE, 'sess-a', async whose => {
+      if (whose && broken) return { exitCode: 2, stdout: '', stderr: 'Traceback' }
+      if (whose) return { exitCode: 1, stdout: '', stderr: 'ultra-progress: no /ultra runs under /x/ultra started by session sess-a' }
+      if (hold) await hold
+      return { exitCode: 0, stdout: JSON.stringify(NEWER), stderr: '' }
+    })
+    const ask = (args: string) => $.command.run({ command: 'ultra-watch', args, origin: { kind: 'composer' },
+      presentation: { isFullscreen: true, columns: 160 } })
+    await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+    await clock.settle()
+    const all = await ask('all')
+    // Act
+    let late: Promise<unknown> = Promise.resolve()
+    if (how === 'fails') broken = true
+    else {
+      hold = new Promise(done => { release = done })
+      late = ask('')
+      await clock.settle()
+    }
+    const mine = await ask('mine')
+    release()
+    await late
+    // Assert: neither the answer nor the status line names the other window's run any more
+    expect(all.text).toBe(`Watching /ultra run ${NEWER.run} (fixing).`)
+    expect(mine.text).not.toContain(NEWER.run)
+    expect(said.status.at(-1)).toBeUndefined()
+    const after = await ask('')
+    expect(after.text).not.toContain(NEWER.run)
+  })
+}
+
+for (const [why, id] of [['cannot be read', null], ['is not a session id', 'not an id; rm -rf']] as const) {
+  test(`a window whose session id ${why} shows no run until /ultra-watch all`, async ($, on) => {
+    // Arrange: another window's run is the latest one; this window cannot say which session it is
+    const said: Said = { status: [], toasts: [], polls: 0 }
+    const clock = world(on, NEWER, said, ALIVE, id)
+    const ask = (args: string) => $.command.run({ command: 'ultra-watch', args, origin: { kind: 'composer' },
+      presentation: { isFullscreen: true, columns: 160 } })
+    // Act
+    await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+    await clock.settle()
+    await clock.advance(60_000)
+    const quiet = { polls: said.polls, status: said.status.filter(Boolean), toasts: [...said.toasts] }
+    const mine = await ask('')
+    const all = await ask('all')
+    await ask('mine')
+    // Assert: ultra-progress is never asked for every session's runs behind the user's back
+    expect(quiet).toEqual({ polls: 0, status: [], toasts: [] })
+    expect(mine.text).toMatch(/^No \/ultra run started from this window/)
+    expect(all.text).toBe(`Watching /ultra run ${NEWER.run} (fixing).`)
+    expect(said.polls).toBeGreaterThan(0)
+  })
 }
 
 for (const surface of SURFACES) {
@@ -146,7 +237,7 @@ for (const surface of SURFACES) {
       props: { title: 'ULTRA', isFocused: false, bodyColumns: 100, placement: 'dock', scroll: { offset: 0, bodyRows: 40 }, view: {} } })
     // Assert
     expect(said.status.at(-1)).toBe(undefined)
-    expect(await ui.find({ text: /No \/ultra run found/ })).toBeDefined()
+    expect(await ui.find({ text: /No \/ultra run started from this window/ })).toBeDefined()
   })
 }
 
@@ -165,7 +256,7 @@ test('/ultra-watch opens the pane and names the run it is watching', async ($, o
 test('/ultra-watch says when ultra-progress is not installed', async ($, on) => {
   // Arrange: the shell finds no ultra-progress anywhere
   const said = { status: [] as (string | undefined)[], toasts: [] as string[] }
-  mock.clock(on)
+  const clock = mock.clock(on)
   on('process.run', async () => ({
     value: { exitCode: 127, stdout: '', stderr: 'ultra-progress: not found', isStdoutTruncated: false, isStderrTruncated: false },
   }))
@@ -176,8 +267,10 @@ test('/ultra-watch says when ultra-progress is not installed', async ($, on) => 
   })
   on('ui.toast', async () => ({ value: undefined }))
   on('session.start', async ($, e) => ({ cwd: e.cwd }))
+  on('session.id', async () => ({ value: 'sess-a' }))
   on('ui.open', async () => ({ value: { isPlaced: true as const } }))
   await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  await clock.settle()
   // Act
   const result = await $.command.run({ command: 'ultra-watch', args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 160 } })
   // Assert
@@ -234,4 +327,68 @@ test('a run route stops while it is watched gets one toast', async ($, on) => {
   await clock.advance(20_000)
   // Assert
   expect(said.toasts).toEqual(['ULTRA stopped while fixing: its route process is gone (killed, crashed or a restart), 0/2 units merged'])
+})
+
+
+/** A window nothing was started from: ultra-progress finds no run, and route's runs folder was last changed at `folder.mtimeMs`. */
+function idleWorld(on: On, folder: { mtimeMs: number }, said: { polls: number; ps: number }) {
+  const clock = mock.clock(on, { now: Date.UTC(2026, 10, 7, 0, 0, 0) })
+  on('process.run', async (_$, e) => {
+    if (e.argv[2] === PS) said.ps += 1
+    else said.polls += 1
+    return { value: { exitCode: 1, stdout: '', stderr: 'ultra-progress: no /ultra runs under /h/.local/state/route/ultra started by session s',
+      isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  on('env.get', async (_$, e) => ({ value: e.name === 'HOME' ? '/h' : undefined }))
+  on('fs.stat', async (_$, e) => (e.path === '/h/.local/state/route/ultra'
+    ? { value: { kind: 'dir' as const, size: 0, mtimeMs: folder.mtimeMs, isLink: false } }
+    : { deny: 'no such file' }))
+  on('command.register', async (_$, e) => ({ value: { command: e.name } }))
+  on('ui.status', async () => ({ value: undefined }))
+  on('ui.toast', async () => ({ value: undefined }))
+  on('session.start', async (_$, e) => ({ cwd: e.cwd }))
+  on('session.id', async () => ({ value: 's' }))
+  on('ui.open', async () => ({ value: { isPlaced: true as const } }))
+  return clock
+}
+
+test('a window with no run starts ultra-progress once, then nothing while route\'s runs folder is unchanged', async ($, on) => {
+  // Arrange
+  const said = { polls: 0, ps: 0 }
+  const clock = idleWorld(on, { mtimeMs: 1000 }, said)
+  // Act: the session starts, then ten minutes pass (30 idle looks)
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  await clock.settle()
+  await clock.advance(600_000)
+  // Assert: the one poll at the start, and no process since
+  expect(said).toEqual({ polls: 1, ps: 0 })
+})
+
+test('a run folder appearing wakes an idle window, which goes quiet again when the run is not its own', async ($, on) => {
+  // Arrange: an idle window that has gone quiet
+  const said = { polls: 0, ps: 0 }
+  const folder = { mtimeMs: 1000 }
+  const clock = idleWorld(on, folder, said)
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  await clock.settle()
+  await clock.advance(60_000)
+  // Act: another window starts a run (a new folder under route's runs folder), then ten minutes pass
+  folder.mtimeMs = 2000
+  await clock.advance(600_000)
+  // Assert: the poll that saw the change and the ones owed after it, then quiet
+  expect(said.polls).toBe(1 + 1 + SETTLE_POLLS)
+})
+
+test('/ultra-watch polls a quiet window at once', async ($, on) => {
+  // Arrange: an idle window that has gone quiet
+  const said = { polls: 0, ps: 0 }
+  const clock = idleWorld(on, { mtimeMs: 1000 }, said)
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  await clock.settle()
+  await clock.advance(60_000)
+  // Act
+  const result = await $.command.run({ command: 'ultra-watch', args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 160 } })
+  // Assert
+  expect(said.polls).toBe(2)
+  expect(result.text).toMatch(/^No \/ultra run started from this window/)
 })

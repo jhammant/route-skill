@@ -20,6 +20,7 @@ block, exactly as printed:
 ```bash
 UV_OFFLINE=1 ultra-progress --once --width 100            # latest run
 UV_OFFLINE=1 ultra-progress --once --width 100 <run-id>   # a given run (or unique prefix)
+UV_OFFLINE=1 ultra-progress --once --width 100 --session "$CLAUDE_CODE_SESSION_ID"   # the latest run this session started
 ```
 
 `UV_OFFLINE=1` uses the cached `rich`, so it also runs inside Codex's sandbox, which has
@@ -108,3 +109,6 @@ Finish the data layer and harden the new "Money" section of Schools in Reach (re
 - `--json` prints the same data for the ultra-watch mod: everything above as `totals`,
   `phases` (each with its agent rows) and `log` (up to 12 lines), next to the older
   per-unit keys.
+- `--session <id>` counts only the runs that Claude Code session started (route records the
+  session when a run starts). Use it when several windows are running `/ultra` at once.
+  An empty id is refused: where `CLAUDE_CODE_SESSION_ID` is not set (Codex), name the run instead.

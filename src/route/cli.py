@@ -625,7 +625,7 @@ def cmd_outcome(args: argparse.Namespace) -> int:
     score = args.score
     if outcome == "abandoned":
         args.abandoned = True
-    if args.abandoned or args.fix_passes is not None:
+    if args.abandoned or (args.fix_passes is not None and score is None):
         score = score_from_fix_passes(args.fix_passes or 0, abandoned=args.abandoned)
     if args.abandoned:
         outcome = "abandoned"
@@ -1005,7 +1005,9 @@ def _parser(prog: str) -> argparse.ArgumentParser:
     # route ultra grades the units of the swarm it ran; hidden because nothing else should.
     settle.add_argument("--within-swarm", dest="within_swarm", default=None, help=argparse.SUPPRESS)
     settle.add_argument("--weight", type=_weight_arg, default=1.0, help=argparse.SUPPRESS)
-    settle.set_defaults(func=cmd_outcome, shape=None, tier=None, arm=None, score=None, outcome=None)
+    # A unit merged with findings left: its real pass count, and a grade below a clean merge's.
+    settle.add_argument("--score", type=_score_arg, default=None, help=argparse.SUPPRESS)
+    settle.set_defaults(func=cmd_outcome, shape=None, tier=None, arm=None, outcome=None)
 
     u = sub.add_parser("ultra", help="plan, build, review, fix and integrate a goal on the best models with quota")
     u.add_argument("goal", nargs="*", help='the goal as one argument; or "status [RUN_ID]" / "cancel RUN_ID" / '

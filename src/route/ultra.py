@@ -17,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -31,17 +32,19 @@ from . import caps, cli
 from .complexity import is_long_horizon
 from .digest import digest_preamble, write_digest
 from .eligibility import check_pin, gate_keys, is_remote, quota_provider
+from .outcomes import score_from_fix_passes
 from .pools import Pool, pool_family, pools_for_host
 from .roster import role_for
 from .sensitive import detect_sensitive
 from .storage import atomic_write, state_dir
 from .swarm import provider_slots
-from .swarm_dispatch import (has_result_commit, is_artefact, render_brief, resolve_base_ref, run_swarm_manifest,
-                             signal_tree, stage_argv, swarm_dir, ungraded_outcome, worker_state)
+from .swarm_dispatch import (artefact_pathspecs, has_result_commit, is_artefact, never_committed, render_brief,
+                             resolve_base_ref, run_swarm_manifest, signal_tree, stage_argv, swarm_dir,
+                             ungraded_outcome, worker_state)
 from .swarm_status import utc_now
 from .ultra_plan import Plan, PlanError, lint_plan, merge_overlaps, parse_plan, planner_prompt, to_manifest
-from .ultra_review import (Finding, confirm, fix_prompt, merge_prompt, needs_review, parse_review, resolved,
-                           review_prompt, unit_diff)
+from .ultra_review import (SEVERITIES, Finding, confirm, fix_prompt, merge_prompt, needs_review, parse_review,
+                           resolved, review_prompt, unit_diff)
 from .ultra_safety import run_checked, screen_digest
 from .ultra_select import (candidates, dispatch_template, model_label, model_rank, pick, review_independence,
                            pinned, set_pin)
@@ -49,6 +52,11 @@ from .ultra_select import (candidates, dispatch_template, model_label, model_ran
 RUN_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,80}$")
 SCHEMA = "route-ultra-progress/1"
 MAX_FIX_PASSES = 2
+#: Passes a unit can earn after those, one at a time: its check has to pass and the pass has
+#: to leave fewer confirmed findings open than the one before it did.
+EXTRA_FIX_PASSES = 2
+#: What a unit merged with low findings left earns, as a share of a clean merge after the same passes.
+PARTIAL_SHARE = 0.5
 #: Seconds. Module constants so a test (or an operator) can shorten them.
 PLANNER_TIMEOUT = 1800
 REVIEW_TIMEOUT = 1800
@@ -80,11 +88,13 @@ class Run:
 
     A watcher (``route ultra status``) and a canceller only ever see this file,
     so it carries every PID the run started and each unit's current state.
+    ``session`` is the Claude Code session that started the run, so a watcher in
+    another window can leave it alone.
     Mutations and saves share a reentrant lock; direct/nested progress edits
     must also hold ``lock`` so serialization never races another unit's update.
     """
 
-    def __init__(self, run_id: str, goal: str, repo: Path, base: str, host: str):
+    def __init__(self, run_id: str, goal: str, repo: Path, base: str, host: str, session: str | None = None):
         self.id = run_id
         self.dir = ultra_dir(run_id)
         self.lock = threading.RLock()
@@ -99,10 +109,10 @@ class Run:
         self.stranded = ""
         self.progress: dict = {
             "schema": SCHEMA, "run_id": run_id, "goal": goal, "repo": str(repo), "base": base,
-            "base_sha": None, "host": host, "pid": os.getpid(), "state": "starting", "step": "",
+            "base_sha": None, "host": host, "session": session, "pid": os.getpid(), "state": "starting", "step": "",
             "started_at": utc_now(), "updated_at": None, "finished_at": None, "exit_code": None,
             "context": {}, "planner": None, "plan_problems": [], "pids": [], "units": {}, "held": [],
-            "integration": {}, "notes": [], "quota_events": [], "quota_standing": [],
+            "integration": {}, "open": None, "notes": [], "quota_events": [], "quota_standing": [],
         }
 
     def save(self) -> None:
@@ -353,8 +363,16 @@ def _throwaway(repo: Path, path: Path, rev: str, *, lock):
             _git(repo, "worktree", "remove", "--force", str(path))
 
 
+def _head(worktree: Path) -> str | None:
+    head = _git(worktree, "rev-parse", "--verify", "HEAD")
+    return head.stdout.strip() if head.returncode == 0 and getattr(head, "stdout", None) else None
+
+
 class CommitError(RuntimeError):
     """A result that could not be kept: wrong branch, or git refused the commit."""
+
+
+MOVED = "its check moved the branch it ran on"
 
 
 def _on_branch(worktree: Path, branch: str, base_sha: str | None = None) -> str | None:
@@ -375,8 +393,12 @@ def _on_branch(worktree: Path, branch: str, base_sha: str | None = None) -> str 
 
 
 def _commit_if_changed(worktree: Path, message: str, *, branch: str | None = None,
-                       base_sha: str | None = None) -> bool:
-    """Commit whatever changed; True when a commit was made, False when the tree was clean.
+                       base_sha: str | None = None, only: list[str] | None = None) -> bool:
+    """Commit whatever changed; True when a commit was made, False when there was nothing to keep.
+
+    Build artefacts are never staged, so a tree where nothing else changed has
+    nothing to keep: a check that left ``__pycache__`` behind is not a change.
+    With ``only``, those files are the whole commit, whatever else changed.
 
     Raises CommitError when the worktree is not on ``branch`` or git refused:
     a fix that exists only in a working tree is not a result, and the caller
@@ -391,10 +413,14 @@ def _commit_if_changed(worktree: Path, message: str, *, branch: str | None = Non
         raise CommitError(f"git status failed: {status.stderr.strip()}")
     if not status.stdout.strip():
         return False
-    added = _git(worktree, *stage_argv())
+    paths = ["--", *only] if only else []
+    literal = ["--literal-pathspecs"] if only else []
+    added = _git(worktree, *literal, *(["add", "-f", *paths] if only else stage_argv()))
     if added.returncode:
         raise CommitError(f"git add failed: {added.stderr.strip()}")
-    commit = _git(worktree, "commit", "-q", "-m", message)
+    if _git(worktree, *literal, "diff", "--cached", "--quiet", *paths).returncode == 0:
+        return False
+    commit = _git(worktree, *literal, "commit", "-q", "-m", message, *paths)
     if commit.returncode:
         raise CommitError(f"git commit failed: {(commit.stderr or commit.stdout).strip()}")
     return True
@@ -568,6 +594,27 @@ def _write_new_file(path: Path, data: bytes) -> bool:
     return True
 
 
+def _tracked(worktree: Path, paths: list[str]) -> list[str]:
+    """Those of ``paths`` that git holds as regular files in the worktree's index, in the order given.
+
+    Git is the only record of what is on a unit's branch. A file that was
+    written or copied but never committed (build output, anything an ignore
+    rule covers) is not part of the unit, so it is not listed as one of its
+    tests and its path is never handed to a git command.
+    """
+    if not paths:
+        return []
+    listed = _git(worktree, "--literal-pathspecs", "ls-files", "-s", "-z", "--", *paths)
+    if listed.returncode:
+        raise CommitError(f"git ls-files failed: {listed.stderr.strip()}")
+    held = set()
+    for entry in listed.stdout.split("\0"):
+        mode, _, path = entry.partition("\t")
+        if mode.startswith("100"):
+            held.add(path)
+    return [path for path in paths if path in held]
+
+
 def _carry_review_tests(review_wt: Path, unit_wt: Path, unit_id: str, *, branch: str | None = None) -> list[str]:
     """New test files the reviewer wrote travel to the unit's branch, so repros can run there.
 
@@ -575,6 +622,9 @@ def _carry_review_tests(review_wt: Path, unit_wt: Path, unit_id: str, *, branch:
     written without following symlinks and only inside the two worktrees: a
     reviewer cannot edit the unit's code or its existing tests through this
     door, and a link it plants (to a credential file, say) is not copied.
+    Build output from running those tests stays behind. The commit holds those
+    tests alone: the unit's check may have rewritten a tracked file since the
+    commit the reviewer read.
     """
     status = _git(review_wt, "status", "--porcelain", "--untracked-files=all")
     review_root, unit_root = review_wt.resolve(), unit_wt.resolve()
@@ -583,7 +633,7 @@ def _carry_review_tests(review_wt: Path, unit_wt: Path, unit_id: str, *, branch:
         if not line.startswith("?? "):
             continue
         rel = line[3:].strip().strip('"')
-        if not rel.startswith(("tests/", "test/")) or ".." in Path(rel).parts:
+        if not rel.startswith(("tests/", "test/")) or ".." in Path(rel).parts or is_artefact(rel):
             continue
         source, target = review_wt / rel, unit_wt / rel
         if source.is_symlink() or not source.is_file() or source.resolve() != review_root / rel:
@@ -598,7 +648,7 @@ def _carry_review_tests(review_wt: Path, unit_wt: Path, unit_id: str, *, branch:
             carried.append(rel)
     if carried:
         try:
-            _commit_if_changed(unit_wt, f"ultra({unit_id}): review tests", branch=branch)
+            _commit_if_changed(unit_wt, f"ultra({unit_id}): review tests", branch=branch, only=carried)
         except CommitError:
             # Tests that are not on the branch would not reach the merge; leave the tree as it was.
             _git(unit_wt, "reset", "-q", "--", *carried)
@@ -677,6 +727,9 @@ def _review_unit(run: Run, unit: dict, row: dict, pools: dict[str, Pool], quota:
             "confirmed": [finding.to_dict() for finding in confirmed],
             "advisory": [finding.to_dict() for finding in advisory], "carried_tests": carried,
             "attempts": list(tried), "note": "; ".join(failures)})
+        if carried and base_sha:
+            # The tests are a new commit on the unit's branch; the commit recorded for the unit follows it.
+            _record_scope(run, unit, row, base_sha)
         return confirmed
     if not failures:
         failures.append("no reviewer with quota")
@@ -720,13 +773,159 @@ def _check_output(log: str) -> str:
     return text[marker + 1:] if marker >= 0 else text[-6000:]
 
 
+def _add_findings(known: list[Finding], found: list[Finding]) -> list[Finding]:
+    """``known`` plus what a later review ``found``, with nothing lost.
+
+    Only the same finding seen again (same title, same repro) is folded into
+    one entry, and that entry takes the worse of the two severities. Two
+    findings that one command happens to show are still two findings.
+    """
+    merged = list(known)
+    for finding in found:
+        same = next((index for index, old in enumerate(merged)
+                     if (old.title, old.repro) == (finding.title, finding.repro)), None)
+        if same is None:
+            merged.append(finding)
+        elif SEVERITIES.index(finding.severity) < SEVERITIES.index(merged[same].severity):
+            merged[same] = finding
+    return merged
+
+
+def _review_tests(run: Run, unit_id: str, worktree: Path) -> list[str]:
+    """The test files reviewers added to the unit's branch that are still there.
+
+    Only regular files that resolve inside the worktree and that git tracks
+    count: a path recorded at one review is not trusted again later, when a
+    fixer may have put a link in its way or taken the file off the branch.
+    """
+    with run.lock:
+        state = run.progress["units"].get(unit_id, {})
+        reviews = [*state.get("prior_reviews", []), state.get("review") or {}]
+    root, added = worktree.resolve(), set()
+    for review in reviews:
+        for path in review.get("carried_tests", []):
+            target = worktree / path
+            if not target.is_symlink() and target.is_file() and target.resolve() == root / path:
+                added.add(path)
+    return _tracked(worktree, sorted(added))
+
+
+def _own_branch(row: dict, base_sha: str) -> Path:
+    """The unit's worktree, once it is known to be on the unit's own branch; CommitError otherwise.
+
+    What follows resets and rewrites that branch, so it is never done to a
+    tree that might be something else.
+    """
+    worktree, branch = Path(row["worktree"]), row.get("branch")
+    problem = _on_branch(worktree, branch, base_sha or None) if branch else "the unit has no branch of its own"
+    if problem:
+        raise CommitError(problem)
+    return worktree
+
+
+def _back_to_commit(row: dict, base_sha: str, rev: str = "HEAD") -> None:
+    """Put a unit's worktree back to what its last commit (or ``rev``) holds, build artefacts aside.
+
+    A fixer stopped by a usage cap can leave half an edit behind. Nobody has
+    reviewed it and no check has passed with it, so it must not be checked or
+    committed together with what the unit keeps.
+    """
+    worktree = _own_branch(row, base_sha)
+    for argv in (("reset", "-q", "--hard", rev), ("clean", "-q", "-fd", "--", ".", *artefact_pathspecs())):
+        done = _git(worktree, *argv)
+        if done.returncode:
+            raise CommitError(f"git {argv[0]} failed: {done.stderr.strip()}")
+
+
+def _check_without(unit: dict, row: dict, tests: list[str], base_sha: str, *, keep: bool) -> int:
+    """The exit code of the unit's check on a commit that leaves ``tests`` out.
+
+    The check runs on that commit itself, not on a tree with files moved
+    aside, so what passes is what would merge. The worktree is first put back
+    to its last commit: an earlier run of the check may have rewritten the
+    very files that are to be taken out. The commit holds nothing but the
+    removals. It stays only when ``keep`` and the check passed; otherwise the
+    branch goes back to where it was. The check is the repo's own script and can
+    switch branches, so the worktree is looked at again before that reset.
+    """
+    _back_to_commit(row, base_sha)
+    worktree = Path(row["worktree"])
+    before = _head(worktree)
+    removed = _git(worktree, "--literal-pathspecs", "rm", "-q", "--", *tests)
+    commit = removed if removed.returncode else _git(
+        worktree, "--literal-pathspecs", "commit", "-q", "-m",
+        f"ultra({unit['id']}): leave out the tests reviewers added", "--", *tests)
+    if commit.returncode:
+        _git(_own_branch(row, base_sha), "reset", "-q", "--hard", before)
+        raise CommitError(f"the reviewers' tests could not be taken out: {(commit.stderr or commit.stdout).strip()}")
+    tip = _head(worktree)
+    rc = run_checked(unit["check"], worktree, timeout=CHECK_TIMEOUT).rc
+    moved = _head(worktree) != tip
+    if rc or moved or not keep:
+        back = _git(_own_branch(row, base_sha), "reset", "-q", "--hard", before)
+        if back.returncode:
+            raise CommitError(f"the reviewers' tests could not be put back: {back.stderr.strip()}")
+    if moved:
+        raise CommitError(MOVED)
+    return rc
+
+
+def _check_kept(run: Run, unit: dict, row: dict, findings: list[Finding], base_sha: str, *,
+                commit: bool) -> tuple[int, dict | None]:
+    """The unit's check on the commit it would be kept at: 0 or the exit code it fails with.
+
+    The worktree is first put back to its last commit. Then:
+
+    - only low findings left: the unit would merge, without any test the
+      reviewers added. Some of those fail while the findings are open, a
+      repro need not say which, and one failing test in the result fails the
+      goal check for every unit. So the check has to pass on the commit
+      without them. With ``commit`` that commit is kept, and the second value
+      says which tests were left out and the commit that still has them;
+    - a medium or high finding left: the unit would stay on its own branch,
+      tests and all. A failure that goes away without the reviewers' tests is
+      those findings showing, which is already known and does not count.
+
+    What passed is only the commit that was checked. A check that moves the
+    branch gets it put back, and the unit is not kept (CommitError).
+    """
+    _back_to_commit(row, base_sha)
+    worktree = Path(row["worktree"])
+    tests = _review_tests(run, unit["id"], worktree)
+    before = _head(worktree)
+    if tests and all(finding.severity == "low" for finding in findings):
+        rc = _check_without(unit, row, tests, base_sha, keep=commit)
+        return rc, ({"paths": tests, "from": before} if commit and not rc else None)
+    result = run_checked(unit["check"], worktree, timeout=CHECK_TIMEOUT)
+    if _head(worktree) != before:
+        back = _git(_own_branch(row, base_sha), "reset", "-q", "--hard", before)
+        raise CommitError(MOVED + (f", and it could not be put back: {back.stderr.strip()}" if back.returncode else ""))
+    if result.rc and tests and _check_without(unit, row, tests, base_sha, keep=False) == 0:
+        return 0, None
+    return result.rc, None
+
+
+def _severities(findings: list[Finding]) -> str:
+    """How many findings of each severity, worst first: ``1 high, 2 low``."""
+    counts = {level: sum(1 for finding in findings if finding.severity == level) for level in SEVERITIES}
+    return ", ".join(f"{count} {level}" for level, count in counts.items() if count)
+
+
 def _fix_unit(run: Run, unit: dict, row: dict, confirmed: list[Finding], pools: dict[str, Pool],
               quota: dict, host: str, allow_lower: bool, base_sha: str = "") -> bool:
-    """Up to MAX_FIX_PASSES rounds of repair, checks and fresh review.
+    """Up to MAX_FIX_PASSES rounds of repair, checks and fresh review, then EXTRA_FIX_PASSES
+    more while the unit keeps getting better. True when the unit can go into the result.
 
     Every finding that was ever confirmed is re-run after every pass, not only
     the ones the fixer was told about: a second fix can undo the first, and a
     repro that times out or is refused has not passed.
+
+    A unit that still has confirmed findings when the passes run out is not
+    thrown away if its check passes on the commit it would be kept at (see
+    ``_check_kept``). With only low findings left it goes into the result
+    without the tests the reviewers added, with the findings recorded as
+    ``outstanding``. With a medium or high one left it becomes ``open``:
+    kept, tests and all, for the run's -open branch, never in the result.
     """
     unit_id, worktree, author = unit["id"], Path(row["worktree"]), row["arm"]
     check_output = None if row["accepted"] else _check_output(row["log"])
@@ -735,7 +934,14 @@ def _fix_unit(run: Run, unit: dict, row: dict, confirmed: list[Finding], pools: 
     reason = ""
     tier = unit.get("tier") or "moderate"
     horizon = "long" if is_long_horizon(unit.get("task", "")) else "short"
-    for pass_no in range(1, MAX_FIX_PASSES + 1):
+    # An accepted unit arrives here from its review; one whose check failed has had none.
+    reviewed = bool(row["accepted"])
+    reviewed_tip = _head(worktree) if reviewed else None
+    open_before = len(outstanding) if reviewed else None
+    improving, kept = False, True
+    for pass_no in range(1, MAX_FIX_PASSES + EXTRA_FIX_PASSES + 1):
+        if pass_no > MAX_FIX_PASSES and not improving:
+            break
         fixer = _pick_fixer(pass_no, fixers, author, pools, quota, host, allow_lower, tier, horizon)
         if fixer is None:
             reason = "no fixer with quota"
@@ -744,6 +950,7 @@ def _fix_unit(run: Run, unit: dict, row: dict, confirmed: list[Finding], pools: 
         run.unit(unit_id, state="fixing", fix_passes=pass_no, fixers=list(fixers))
         run.step("fixing", f"{unit_id} pass {pass_no} by {fixer}")
         prompt = fix_prompt(unit, check_output=check_output, confirmed=outstanding, pass_no=pass_no)
+        before = _head(worktree)
         # A fixer at a usage cap fixed nothing: the pass goes to the next fixer, and is still this pass.
         answered, rc, _ = _dispatch_role(
             run, "fixer", f"fixing {unit_id}", fixer, pools, quota, host, prompt, worktree,
@@ -753,6 +960,13 @@ def _fix_unit(run: Run, unit: dict, row: dict, confirmed: list[Finding], pools: 
             fixers.pop()
             run.unit(unit_id, fix_passes=pass_no - 1, fixers=list(fixers))
             reason = "no fixer with quota (usage caps)"
+            if before and _head(worktree) != before:
+                # A capped fixer committed part of its work itself. That commit may undo an earlier
+                # fix, and no finding was run again on it, so it is not part of the unit either.
+                try:
+                    _back_to_commit(row, base_sha, before)
+                except CommitError as exc:
+                    reason, kept = f"{reason}; the unit could not be put back: {exc}", False
             break
         if answered != fixer:
             fixers[-1] = answered
@@ -764,24 +978,63 @@ def _fix_unit(run: Run, unit: dict, row: dict, confirmed: list[Finding], pools: 
             _commit_if_changed(worktree, f"ultra({unit_id}): fix pass {pass_no}", branch=row.get("branch"))
         except CommitError as exc:
             reason = f"fix pass {pass_no} could not be kept: {exc}"
+            kept = False
             break
         if base_sha:
             _record_scope(run, unit, row, base_sha)
         if rc != 0:
             reason = f"fixer exited {rc}"
-            continue
-        if result.rc == 0 and not outstanding:
-            findings = _review_unit(run, unit, row, pools, quota, host, allow_lower,
-                                    Path(run.progress["repo"]), base_sha)
-            if findings is None:
+        else:
+            if result.rc == 0 and not outstanding:
+                findings = _review_unit(run, unit, row, pools, quota, host, allow_lower,
+                                        Path(run.progress["repo"]), base_sha)
+                if findings is None:
+                    return False
+                reviewed, reviewed_tip = True, _head(worktree)
+                if not findings:
+                    run.unit(unit_id, state="fixed", reason=None, outstanding=[])
+                    return True
+                outstanding = findings
+                confirmed = [*confirmed, *findings]
+            reason = (f"check exit {result.rc}" if result.rc else "") + (
+                ("; " if result.rc else "") + f"{len(outstanding)} confirmed finding(s) remain" if outstanding else "")
+        improving = rc == 0 and result.rc == 0 and open_before is not None and len(outstanding) < open_before
+        open_before = len(outstanding) if reviewed else None
+    if kept and outstanding:
+        # The last check ran before the last review, and a review can add a failing test:
+        # the decision to keep the unit is made on the commit that would be kept.
+        try:
+            # Fixers changed the unit after its last review. A missing review never counts as
+            # a clean one, so somebody looks at what they left before it merges.
+            unseen = _head(worktree) != reviewed_tip and all(finding.severity == "low" for finding in outstanding)
+            failing, left_out = _check_kept(run, unit, row, outstanding, base_sha, commit=not unseen)
+            if unseen and not failing:
+                # That check may have rewritten a tracked file. What the review finds is run in this
+                # worktree, and has to show on the commit, not be hidden by what the check left.
+                _back_to_commit(row, base_sha)
+                findings = _review_unit(run, unit, row, pools, quota, host, allow_lower,
+                                        Path(run.progress["repo"]), base_sha)
+                if findings is None:
+                    return False
+                outstanding = _add_findings(outstanding, findings)
+                failing, left_out = _check_kept(run, unit, row, outstanding, base_sha, commit=True)
+        except CommitError as exc:
+            reason = f"the unit could not be kept: {exc}"
+        else:
+            left = [finding.to_dict() for finding in outstanding]
+            if failing:
+                if check_output is None:
+                    reason = f"check exit {failing} after the last review; {len(left)} confirmed finding(s) remain"
+            elif any(finding.severity != "low" for finding in outstanding):
+                run.unit(unit_id, state="open", outstanding=left,
+                         reason=f"{len(left)} confirmed finding(s) remain ({_severities(outstanding)})")
                 return False
-            if not findings:
-                run.unit(unit_id, state="fixed", reason=None, outstanding=[])
+            else:
+                if left_out and base_sha:
+                    _record_scope(run, unit, row, base_sha)
+                run.unit(unit_id, state="fixed", outstanding=left, tests_left_out=left_out,
+                         reason=f"{len(left)} low finding{'s' if len(left) != 1 else ''} left open")
                 return True
-            outstanding = findings
-            confirmed = [*confirmed, *findings]
-        reason = (f"check exit {result.rc}" if result.rc else "") + (
-            ("; " if result.rc else "") + f"{len(outstanding)} confirmed finding(s) remain" if outstanding else "")
     run.unit(unit_id, state="failed", reason=reason or "unresolved after fix passes",
              outstanding=[finding.to_dict() for finding in outstanding])
     return False
@@ -823,6 +1076,8 @@ def _rebuild_unit(run: Run, unit: dict, row: dict, manifest: dict, pools: dict[s
         output.write(f"\nAcceptance check: {unit['check']}\n{result.output}")
     try:
         committed = _commit_if_changed(worktree, f"ultra({unit_id}): {arm} result", branch=row.get("branch"))
+        if not committed and (missing := never_committed(worktree)):
+            raise CommitError(missing)
         committed = committed or has_result_commit(worktree, base_sha)
     except (CommitError, OSError, subprocess.CalledProcessError) as exc:
         run.unit(unit_id, state="failed", reason=f"result could not be kept: {exc}", agent_rc=rc, log=str(log))
@@ -840,7 +1095,8 @@ def _rebuild_unit(run: Run, unit: dict, row: dict, manifest: dict, pools: dict[s
 
 def _integrate(run: Run, plan: Plan, rows: dict[str, dict], sound: set[str], repo: Path, base_sha: str,
                pools: dict[str, Pool], quota: dict, host: str, allow_lower: bool, goal: str) -> dict:
-    """Merge every sound unit onto ultra/<run-id> in plan order, then run the goal check there.
+    """Merge every sound unit onto ultra/<run-id>, then run the goal check there. Units with nothing open go
+    first, each group in plan order: one with a finding never takes a clean one's place in a conflict.
 
     Before every merge and commit the worktree must still be on that branch,
     descending from the base; if anything moved it (a model that checked out
@@ -859,17 +1115,16 @@ def _integrate(run: Run, plan: Plan, rows: dict[str, dict], sound: set[str], rep
             result["error"] = f"could not create {branch}: {added.stderr.strip()}"
             run.save()
         return result
-    units = {unit.id: unit.to_dict() for unit in plan.units}
-    for unit in plan.units:
-        if unit.id not in sound:
-            continue
+    with run.lock:
+        outstanding = {uid for uid, state in run.progress.get("units", {}).items() if state.get("outstanding")}
+    for unit in sorted((one for one in plan.units if one.id in sound), key=lambda one: one.id in outstanding):
         reason = _on_branch(path, branch, base_sha)
         if reason:
             with run.lock:
                 result["error"] = f"integration stopped: {reason}"
             run.unit(unit.id, state="unmerged", reason=reason)
             continue
-        problem = _merge_unit(run, units[unit.id], rows[unit.id]["branch"], path, branch, base_sha,
+        problem = _merge_unit(run, unit.to_dict(), rows[unit.id]["branch"], path, branch, base_sha,
                               pools, quota, host, allow_lower, goal)
         if problem:
             run.unit(unit.id, state="conflict", reason=problem[:240])
@@ -878,6 +1133,8 @@ def _integrate(run: Run, plan: Plan, rows: dict[str, dict], sound: set[str], rep
             result["merged"].append(unit.id)
         run.unit(unit.id, state="merged")
     with run.lock:
+        # Keep both report lists in plan order regardless of merge order.
+        result["merged"] = [unit.id for unit in plan.units if unit.id in result["merged"]]
         result["unmerged"] = [unit.id for unit in plan.units if unit.id not in result["merged"]
                               and unit.id not in unchanged]
         head = _git(path, "rev-parse", "--verify", "HEAD")
@@ -951,14 +1208,16 @@ def _restore(path: Path, branch: str, before: str) -> None:
 
 
 def _merge_unit(run: Run, unit: dict, unit_branch: str, path: Path, branch: str, base_sha: str,
-                pools: dict[str, Pool], quota: dict, host: str, allow_lower: bool, goal: str) -> str | None:
+                pools: dict[str, Pool], quota: dict, host: str, allow_lower: bool, goal: str,
+                *, resolve: bool = True) -> str | None:
     """Merge one unit branch into the integration worktree; the reason when it could not be.
 
     Artefact-only conflicts (a worker that committed its ``__pycache__``) are
     settled by dropping those paths: no model wrote them. A real conflict gets
     the integrator ONE pass in the live merge; anything short of a clean result
     with the unit's branch as an ancestor is undone, so the branch never carries
-    half a merge.
+    half a merge. With ``resolve`` off no model is asked: a real conflict is
+    undone and reported.
     """
     unit_id = unit["id"]
     before = _git(path, "rev-parse", "HEAD").stdout.strip()
@@ -980,6 +1239,9 @@ def _merge_unit(run: Run, unit: dict, unit_branch: str, path: Path, branch: str,
     remaining = [rel for rel in conflicted if rel not in artefacts]
     resolver = None
     if remaining:
+        if not resolve:
+            _restore(path, branch, before)
+            return "merge conflict: " + ", ".join(remaining)[:160]
         resolver = pick("integrator", pools, quota, host=host, allow_lower=allow_lower)
         if resolver is None:
             _restore(path, branch, before)
@@ -1020,11 +1282,66 @@ def _merge_unit(run: Run, unit: dict, unit_branch: str, path: Path, branch: str,
     return None
 
 
+def _open_branch(run: Run, plan: Plan, rows: dict[str, dict], repo: Path, base_sha: str, integration: dict,
+                 pools: dict[str, Pool], quota: dict, host: str, allow_lower: bool, goal: str) -> dict | None:
+    """Keep the units that pass their own check but still have a medium or high finding.
+
+    They go onto ``ultra/<run-id>-open``, which starts from the result, so the
+    work is one merge away once the findings are dealt with; the result itself
+    never carries them. ``open-findings.json`` in the run directory says what
+    is left on each, with the command that shows it. No model is asked to
+    settle a conflict here: a unit that does not merge stays on its own branch,
+    and the file says so. None when no unit is open.
+    """
+    with run.lock:
+        waiting = {unit_id: dict(state) for unit_id, state in run.progress["units"].items()
+                   if state["state"] == "open"}
+    if not waiting:
+        return None
+    branch, path = f"ultra/{run.id}-open", run.dir / "open"
+    start = base_sha if integration.get("error") else integration.get("result_sha") or base_sha
+    result = {"branch": branch, "worktree": str(path), "starts_from": start, "merged": [], "unmerged": [],
+              "findings_file": str(run.dir / "open-findings.json"), "goal_check_passed": None, "result_sha": None}
+    with run.lock:
+        run.progress["open"] = result
+    run.step("integrating", f"creating {branch}")
+    added = _git(repo, "worktree", "add", "-b", branch, str(path), start)
+    if added.returncode:
+        with run.lock:
+            result["error"] = f"could not create {branch}: {added.stderr.strip()}"
+    units = {unit.id: unit.to_dict() for unit in plan.units}
+    for unit in plan.units:
+        if unit.id not in waiting:
+            continue
+        problem = result.get("error") or _on_branch(path, branch, base_sha) or _merge_unit(
+            run, units[unit.id], rows[unit.id]["branch"], path, branch, base_sha, pools, quota, host, allow_lower,
+            goal, resolve=False)
+        with run.lock:
+            result["unmerged" if problem else "merged"].append(unit.id)
+        if problem:
+            run.note(f"{unit.id} is not on {branch} ({problem[:160]}); it is on {rows[unit.id]['branch']}")
+    if result["merged"]:
+        run.step("integrating", f"goal check on {branch}")
+        check = run_checked(plan.goal_check, path, timeout=CHECK_TIMEOUT)
+        with run.lock:
+            result.update(goal_check_passed=check.rc == 0, result_sha=_head(path))
+    atomic_write(run.dir / "open-findings.json", json.dumps({
+        "run_id": run.id, "branch": branch, "starts_from": start,
+        "units": [{"id": unit_id, "branch": state.get("branch"), "result_sha": state.get("result_sha"),
+                   "on_open_branch": unit_id in result["merged"], "findings": state.get("outstanding") or []}
+                  for unit_id, state in waiting.items()]}, indent=2) + "\n")
+    run.save()
+    return result
+
+
 def _settle(run: Run, rows: dict[str, dict]) -> None:
     """Only a merged unit whose integration passed the goal check can earn credit.
 
     The swarm fixed each attempt's share before review. Settlement reads it
     under lock from the decision, including the original model identity.
+    A unit merged with findings still open is graded, never recorded as merged
+    or accepted. It keeps its real pass count and gets half the score a clean
+    merge after that many passes would: above abandoned work, below a win.
     """
     goal_passed = run.progress.get("integration", {}).get("goal_check_passed", False)
     for unit_id, row in rows.items():
@@ -1035,8 +1352,14 @@ def _settle(run: Run, rows: dict[str, dict]) -> None:
                 state.update(settled=False, settle_note=f"{neutral}; not graded")
             continue
         accepted = state["state"] == "merged" and goal_passed
-        argv = ["settle", "--decision", row["decision_id"], "--fix-passes", str(state.get("fix_passes", 0)),
-                "--merged" if accepted else "--abandoned", "--within-swarm", run.id]
+        passes = state.get("fix_passes", 0)
+        if accepted and state.get("outstanding"):
+            argv = ["settle", "--decision", row["decision_id"], "--fix-passes", str(passes),
+                    "--score", str(round(score_from_fix_passes(passes) * PARTIAL_SHARE, 10))]
+        else:
+            argv = ["settle", "--decision", row["decision_id"], "--fix-passes", str(passes),
+                    "--merged" if accepted else "--abandoned"]
+        argv += ["--within-swarm", run.id]
         with contextlib.redirect_stdout(io.StringIO()):
             try:
                 rc = cli.main(argv)
@@ -1068,6 +1391,8 @@ def _summary(run: Run, goal: str, plan: Plan | None, arms: dict[str, str], integ
             "fix_passes": state.get("fix_passes", 0), "reason": state.get("reason"),
             "branch": state.get("branch"), "result_sha": state.get("result_sha"),
             "settled": state.get("settled"),
+            "open_findings": list(state.get("outstanding") or []),
+            "tests_left_out": state.get("tests_left_out"),
             "out_of_scope": list(state.get("out_of_scope") or []),
             "rebuilt_after_cap": state.get("rebuilt_after_cap"),
         })
@@ -1082,7 +1407,8 @@ def _summary(run: Run, goal: str, plan: Plan | None, arms: dict[str, str], integ
         "base_sha": run.progress["base_sha"], "state": run.progress["state"], "exit_code": exit_code,
         "planner": run.progress.get("planner"), "context": run.progress.get("context"),
         "plan": plan.to_dict() if plan else None, "plan_problems": run.progress.get("plan_problems", []),
-        "units": units, "held": run.progress.get("held", []), "integration": integration, "quota": quota,
+        "units": units, "held": run.progress.get("held", []), "integration": integration,
+        "open": run.progress.get("open"), "quota": quota,
         "merge_command": (f"git merge --no-ff {integration['branch']}" if integration.get("branch")
                           and (integration.get("merged") or integration.get("fix")) else None),
         "run_dir": str(run.dir), "notes": run.progress.get("notes", []),
@@ -1114,6 +1440,13 @@ def goal_check_verdict(integration: dict, planned: int) -> str:
     return verdict
 
 
+def _restore_command(left_out: dict) -> str:
+    """The command that brings back tests left out of a result, safe to paste whatever the files are called."""
+    paths = left_out["paths"]
+    literal = "--literal-pathspecs " if any(path.startswith(":") or set(path) & set("*?[\\") for path in paths) else ""
+    return f"git {literal}checkout {(left_out['from'] or '')[:12]} -- {' '.join(shlex.quote(path) for path in paths)}"
+
+
 def _summary_md(summary: dict) -> str:
     integration = summary["integration"] or {}
     planned = len((summary.get("plan") or {}).get("units") or summary["units"])
@@ -1139,9 +1472,25 @@ def _summary_md(summary: dict) -> str:
             counts = f"all {planned} units merged"
             if integration.get("no_change"):
                 counts = f"{len(integration['merged'])} merged, {len(integration['no_change'])} no-change"
-            lines.append(f"Result: complete: {counts} and the goal check passed")
+            left = sum(len(unit.get("open_findings") or []) for unit in summary["units"])
+            lines.append(f"Result: complete: {counts} and the goal check passed" if not left else
+                         f"Result: merged with findings open: {counts} and the goal check passed, "
+                         f"with {left} low finding{'s' if left != 1 else ''} left open")
         else:
             lines.append("Result: the goal check failed on the integration branch")
+    held = summary.get("open")
+    if held:
+        on_it = ", ".join(held["merged"]) or "none"
+        check = {True: "passed", False: "FAILED", None: "not run"}[held.get("goal_check_passed")]
+        lines += ["", f"Open branch: {held['branch']} (units: {on_it})",
+                  "These units pass their own checks but still have a medium or high finding, so they are "
+                  f"not in the result. The branch starts from the result; goal check there: {check}.",
+                  f"What is left on each: {held['findings_file']}"]
+        if held.get("unmerged"):
+            lines.append(f"Not on it, because they did not merge there: {', '.join(held['unmerged'])}. "
+                         "Each is on its own branch, named in that file.")
+        if held.get("error"):
+            lines.append(f"Open branch error: {held['error']}")
     if summary["plan_problems"]:
         lines += ["", "Plan problems: " + "; ".join(summary["plan_problems"])]
     lines += quota_section(summary)
@@ -1157,6 +1506,16 @@ def _summary_md(summary: dict) -> str:
                          f"| {unit['fix_passes']} | {scope} | {state} |")
     for row in summary["held"]:
         lines.append(f"| {row['id']} | held | - | - | - | - | {row['reason']} |")
+    open_findings = [(unit, finding) for unit in summary["units"] for finding in unit.get("open_findings") or []]
+    if open_findings:
+        lines += ["", "Open findings (each command fails while the bug is there):"]
+        lines += [f"- {unit['id']} ({unit['state']}) [{finding['severity']}] {finding['title']}: `{finding['repro']}`"
+                  for unit, finding in open_findings]
+        left_out = [unit for unit in summary["units"] if unit.get("tests_left_out")]
+        if left_out:
+            lines += ["", "The tests the reviewers added to these units are not in the result: some fail while the "
+                      "findings are open. To get them back:"]
+            lines += [f"- {unit['id']}: `{_restore_command(unit['tests_left_out'])}`" for unit in left_out]
     if summary["quota"]:
         lines += ["", "Quota (percent used, before -> after):"]
         for provider, labels in summary["quota"].items():
@@ -1191,8 +1550,9 @@ def run_ultra(goal: str, *, repo: str | Path = ".", base: str = "HEAD", context:
               plan_only: bool = False, allow_lower: bool = False, json_out: bool = False,
               host: str = "claude", pin: tuple[str, ...] | list[str] = (),
               private: bool = False, sensitive: bool = False, needs_context: bool = False) -> int:
-    """Exit 0 when the goal passes and every unit merged or needed no change,
-    1 when anything failed, 2 when it could not plan or nothing was usable."""
+    """Exit 0 when the goal passes, every unit merged or needed no change and no
+    confirmed finding is left open; 1 when anything failed or is still open;
+    2 when it could not plan or nothing was usable."""
     goal = goal.strip()
     if not goal:
         print("route ultra: empty goal", file=sys.stderr)
@@ -1221,7 +1581,7 @@ def run_ultra(goal: str, *, repo: str | Path = ".", base: str = "HEAD", context:
             print(f"route ultra: {exc}", file=sys.stderr)
             return exc.exit_code
     set_pin(pin)
-    run = Run(new_run_id(goal), goal, repo_path, base, host)
+    run = Run(new_run_id(goal), goal, repo_path, base, host, session)
     with run.lock:
         run.progress["pin"] = sorted(set(pin))
     try:
@@ -1373,12 +1733,16 @@ def _execute(run: Run, goal: str, repo: Path, base: str, base_sha: str, context:
         futures = [(unit_id, executor.submit(review_and_fix, unit_id, row)) for unit_id, row in rows.items()]
         sound = {unit_id for unit_id, future in futures if future.result()}
 
-    # Keep the original plan and rows: _integrate merges in plan order, never completion order.
     integration = _integrate(run, plan, rows, sound, repo, base_sha, pools, quota, host, allow_lower, goal)
+    _open_branch(run, plan, rows, repo, base_sha, integration, pools, quota, host, allow_lower, goal)
     run.step("settling", "")
     _settle(run, rows)
     finished = set(integration["merged"]) | set(integration.get("no_change", []))
-    exit_code = 0 if integration["goal_check_passed"] and finished == {unit.id for unit in plan.units} else 1
+    # A merged unit with a finding left is in the result, and the run still has something open.
+    with run.lock:
+        clean = not any(state.get("outstanding") for state in run.progress["units"].values())
+    exit_code = 0 if (integration["goal_check_passed"] and clean
+                      and finished == {unit.id for unit in plan.units}) else 1
     return _report(run, goal, plan, arms, integration, usage_before, exit_code, json_out)
 
 
@@ -1473,6 +1837,10 @@ def ultra_status(run_id: str | None = None) -> int:
         verdict = goal_check_verdict(integration, planned)
         print(f"integration: {integration['branch']}: goal check "
               + ("pending" if verdict == "not run" else verdict))
+    held = progress.get("open") or {}
+    if held.get("branch"):
+        print(f"open: {held['branch']}: {', '.join(held.get('merged') or []) or 'no units'} "
+              f"(findings left: {held.get('findings_file')})")
     return 0
 
 

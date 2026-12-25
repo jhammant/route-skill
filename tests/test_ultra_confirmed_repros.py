@@ -1,5 +1,5 @@
 from types import SimpleNamespace as NS
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, patch
 from route import ultra as u, ultra_review as review
 
 
@@ -12,7 +12,7 @@ def test_timeout_does_not_resolve_confirmed_bug():
          patch.object(u, 'run_checked', return_value=NS(rc=0, output='', timed_out=False)), \
          patch.object(review, 'run_checked', return_value=NS(rc=124, output='', timed_out=True)), \
          patch.object(u, '_commit_if_changed', return_value=True):
-        sound = u._fix_unit(Mock(), unit, row, [finding], {}, {}, 'codex', False)
+        sound = u._fix_unit(MagicMock(), unit, row, [finding], {}, {}, 'codex', False)
     assert not sound, 'A timed-out repro was treated as resolved'
 
 
@@ -33,7 +33,7 @@ def test_second_fix_rechecks_previously_passing_repros():
          patch.object(u, 'run_checked', return_value=NS(rc=0, output='', timed_out=False)), \
          patch.object(review, 'run_checked', side_effect=check), \
          patch.object(u, '_commit_if_changed', return_value=True):
-        sound = u._fix_unit(Mock(), dict(id='a', task='task', check='pytest'),
+        sound = u._fix_unit(MagicMock(), dict(id='a', task='task', check='pytest'),
                             dict(worktree='.', arm='author', accepted=True),
                             findings, {}, {}, 'codex', False)
     assert not sound, 'The second fix regressed a repro that was never rerun'

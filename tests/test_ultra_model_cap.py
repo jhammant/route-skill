@@ -320,6 +320,29 @@ def test_clean_rebuild_needs_a_result_commit_to_merge(repo, fake, monkeypatch, s
         assert "0 merged, 1 no-change" in (run_dir / "summary.md").read_text()
 
 
+def test_a_replacement_worker_that_changed_only_a_file_that_is_never_staged_fails_its_unit(repo, fake):  # noqa: F811
+    # Arrange: the repo tracks a fixture under node_modules, and that is all the replacement for a capped worker changes.
+    fixture = Path(repo) / "vendor" / "node_modules" / "fixture.js"
+    fixture.parent.mkdir(parents=True)
+    fixture.write_text("old\n")
+    build.git(repo, "add", "-f", "vendor")
+    build.git(repo, "commit", "-q", "-m", "a fixture that is tracked")
+    alpha = build.unit("alpha", touches=["vendor/node_modules/fixture.js"], tier="hard",
+                       write="vendor/node_modules/fixture.js changed", check="bash tests/passes.sh")
+    build.write_plan(fake, build.plan([alpha], goal_check="bash tests/passes.sh"))
+    cap(fake, "fake-fable", FABLE_LIMIT, role="worker")
+
+    # Act
+    rc = run_ultra("Change one file", repo=str(repo), host="claude")
+
+    # Assert: the change is not in the result, and the run says so.
+    summary, run_dir = build.latest_run()
+    [row] = summary["units"]
+    assert row["arm"] == "claude-work" and row["rebuilt_after_cap"] == "claude-work-fable"
+    assert rc != 0 and row["state"] == "failed", (run_dir / "summary.md").read_text()
+    assert "vendor/node_modules/fixture.js" in row["reason"]
+
+
 def test_a_capped_worker_with_no_arm_left_fails_its_unit_with_the_reason(repo, fake, capsys):  # noqa: F811
     # Arrange: a run pinned to Fable, which plans and then runs out.
     build.write_plan(fake, build.plan(build.two_units()))

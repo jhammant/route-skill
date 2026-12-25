@@ -23,9 +23,25 @@ description: Run a goal as your own ultracode with `route ultra`. It plans the g
    preferably from a different family. If no reviewer returns a valid review,
    the unit stays out of the merge.
 4. A failed check or a bug Ultra can reproduce triggers a fix. Each unit gets
-   up to two fix passes in total. Once its check and the commands that exposed
-   the bugs all pass, the repaired code gets a fresh review, even for a small
-   change.
+   two fix passes. Once its check and the commands that exposed the bugs all
+   pass, the repaired code gets a fresh review, even for a small change. A
+   unit earns a third and a fourth pass only while its check passes and each
+   pass leaves fewer confirmed bugs than the one before.
+   Work that passes its check is kept when the passes run out. The check is
+   run again on the commit the unit would be kept at; anything a fixer left
+   uncommitted is discarded first.
+   - Only low findings left: the unit merges, and `summary.md` lists them
+     under "Open findings". It merges without the tests the reviewers added
+     to it, because some fail while the findings are open; its check has to
+     pass on that commit. `summary.md` gives the command that gets the tests
+     back. Its model is graded as a partial result, not a win.
+   - A medium or high finding left: the unit stays out of the result and goes
+     onto `ultra/<run-id>-open`, a branch that starts from the result and
+     keeps those tests (a failure caused only by them does not count).
+     `open-findings.json` in the run directory lists what is left on each
+     unit, with the command that shows it and the commit to run it at.
+   A unit whose check fails for any other reason, or that no reviewer could
+   review, is still left out of both.
 5. Cleared branches are merged onto `ultra/<run-id>`. Build artefacts
    (`__pycache__`, `*.pyc`, caches, `node_modules`) are never staged, and
    checks run with `PYTHONDONTWRITEBYTECODE=1`, so they cannot cause add/add
@@ -138,8 +154,8 @@ stops a run.
 
 | Exit | Meaning |
 |---|---|
-| 0 | Every unit merged or reported `no-change`, and the goal check passed. |
-| 1 | A unit failed, was held or conflicted, or the goal check failed. |
+| 0 | Every unit merged or reported `no-change`, the goal check passed and no confirmed finding is left open. |
+| 1 | A unit failed, was held or conflicted, a confirmed finding is still open, or the goal check failed. |
 | 2 | It could not plan, or no usable model had quota. |
 
 On exit 2, tell the user why and, when no top model had quota, offer
@@ -178,7 +194,8 @@ the user that line; don't rerun on your own.
 
 Each run lives in `~/.local/state/route/ultra/<run-id>/` (under
 `ROUTE_STATE_DIR` when set) with `plan.json`, `manifest.json`,
-`progress.json`, `summary.md` and `summary.json`. Read only `summary.md`. Open
+`progress.json`, `summary.md` and `summary.json`, plus `open-findings.json`
+when a unit went onto the open branch. Read only `summary.md`. Open
 a worker log only when a unit failed, and then only that unit's log.
 
 Tell the user, in a few lines rather than pasted JSON:
@@ -192,6 +209,17 @@ Tell the user, in a few lines rather than pasted JSON:
   column); they do not fail the unit, but the user should look at them;
 - which reviews found real bugs (confirmed by their repro) and whether the
   fixes held; say so when a review was same-family rather than cross-family;
+- every line under "Open findings": the unit, the severity and the command
+  that fails. A run that merged everything still exits 1 while one is open,
+  so say that the result is usable and what is left to fix. When the summary
+  says tests were left off the result, pass on the `git checkout` command
+  that gets them back: a finding's command may need its test;
+- the open branch, `ultra/<run-id>-open`, when there is one: which units are
+  on it, that they pass their own checks but have a medium or high finding
+  left, and whether the goal check passes there (it fails when it runs the
+  tests of those findings). Name any unit the summary says did not merge
+  onto it. It is not the result. Offer to fix those findings on it; don't
+  merge it;
 - quota spent per pool, and every line under "Quota events" (a model that hit
   its usage cap, and which arm took over);
 - the exact merge command if `summary.md` includes one, such as
@@ -199,7 +227,8 @@ Tell the user, in a few lines rather than pasted JSON:
 
 Outcomes are already settled: don't run `route settle` on the units. Failed
 units are not retried automatically; suggest a narrower goal or a rerun when
-more quota is free.
+more quota is free. A failed unit's work is still on its own branch
+(`swarm/<run-id>/<unit>`, named in `summary.json`).
 
 ## Research mode
 

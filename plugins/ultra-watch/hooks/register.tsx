@@ -1,4 +1,6 @@
 // ultra-watch: /ultra runs inside Claude Code, the way ultracode workflows are shown.
+// A window shows the runs its own session started, and no other window's: the status line,
+// toasts and pane stay quiet elsewhere (`/ultra-watch all` lifts that for one window).
 // Polls `ultra-progress --json` (route-skill), keeps a status-line entry, raises a toast
 // when a unit passes or fails its check, is reviewed, fixed or merged and when the run ends
 // (or its route process is found gone), and draws a live workflow pane on /ultra-watch: a
@@ -9,13 +11,17 @@ import type { EngineInterface, Register } from 'claude-code'
 
 import type { UltraModel, UltraPhase, UltraPhaseAgent } from '../types'
 import {
-  classify, columns, diff, folded, goneFromPs, headline, isLive, isShown, isStopped, MAX_SUBS, NO_RICH, pollArgv, progressPath,
-  psArgv, runProcess, stateLabel, statusText, stateWord, view,
+  classify, columns, diff, folded, goneFromPs, headline, idleSkip, isLive, isShown, isStopped, MAX_SUBS, NO_RICH, NO_SESSION,
+  pollArgv, progressPath, psArgv, runProcess, sessionArg, stateLabel, statusText, stateWord, ultraDir, view,
 } from './logic'
 
 const PANE = 'ultra-watch'
 const POLL_MS = 4000
-/** With no live run, poll every this many ticks (20 s) instead of every one. */
+/**
+ * With no live run, look every this many ticks (20 s) instead of every one. A look starts
+ * ultra-progress only when route's runs folder or the shown run has changed since the last
+ * one (`idleSkip`): a window with no run costs two stats a look and no process.
+ */
 const IDLE_EVERY = 5
 /** Failed polls in a row before the pane says why. */
 const ERRORS_SHOWN = 3
@@ -54,6 +60,28 @@ let online = false
 let live = false
 let ticks = 0
 let errors = 0
+/** `/ultra-watch all`: this window also shows runs other sessions started, until `/ultra-watch mine` or a reload. */
+let anySession = false
+/** Counts the changes of whose runs this window shows. A poll that began before the last one answers another question: what it says is dropped. */
+let scope = 0
+/** The run the last settled poll found, whether it is on the status line, the stamp that poll left (null: poll at the next idle tick) and the polls owed after a change. */
+let shown: string | null = null
+let showing = false
+let quiet: string | null = null
+let settle = 0
+
+/**
+ * Whose runs this window shows: its own session's, '' for anyone's (only after /ultra-watch all),
+ * or null when its session id cannot be read or is not one: then it shows no run at all.
+ */
+async function watched($: EngineInterface): Promise<string | null> {
+  if (anySession) return ''
+  try {
+    return sessionArg(await $.session.id()) || null
+  } catch {
+    return null
+  }
+}
 
 /** The on/off switch lives in $.store; anywhere without a store (tests) counts as on. */
 async function isOn($: EngineInterface): Promise<boolean> {
@@ -72,12 +100,43 @@ async function setOn($: EngineInterface, on: boolean): Promise<void> {
   }
 }
 
-async function poll($: EngineInterface): Promise<void> {
+/**
+ * When route's runs folder and one run's progress.json last changed, as one string; '' when
+ * the folder cannot be placed. Two stats and no process: what an idle window checks instead
+ * of starting ultra-progress (a shell, uv and Python) every 20 s.
+ */
+async function stamp($: EngineInterface, run: string | null): Promise<string> {
+  try {
+    const dir = ultraDir({ HOME: await $.env.get('HOME'), ROUTE_STATE_DIR: await $.env.get('ROUTE_STATE_DIR') })
+    if (!dir) return ''
+    const changed = async (path: string) => {
+      try {
+        return String((await $.fs.stat(path)).mtimeMs)
+      } catch {
+        return 'none'
+      }
+    }
+    return `${await changed(dir)}:${run ? await changed(`${dir}/${run}/progress.json`) : ''}`
+  } catch {
+    return ''
+  }
+}
+
+/** `force`: asked for by the person (/ultra-watch), so it runs even where an idle poll would be skipped. */
+async function poll($: EngineInterface, force = false): Promise<void> {
   if (busy) return
   if (!(await isOn($))) return
   busy = true
+  const asked = scope
   try {
-    const r = await $.process.run(pollArgv($.plugin.root, online), { timeoutMs: 30_000 })
+    const before = await stamp($, shown)
+    const idle = idleSkip(before, quiet, settle, showing)
+    settle = idle.settle
+    if (idle.skip && !force) return
+    quiet = null
+    const who = await watched($)
+    const r = who === null ? NO_SESSION : await $.process.run(pollArgv($.plugin.root, online, who), { timeoutMs: 30_000 })
+    if (asked !== scope) return
     const got = classify(r)
     if (got.kind === 'offline' || (online && got.kind === 'error')) {
       // Fetch rich once with the network; if that fails too, say so and keep trying slowly.
@@ -93,12 +152,22 @@ async function poll($: EngineInterface): Promise<void> {
     errors = 0
     online = false
     let m = got.kind === 'run' ? got.model : null
+    // This poll settled: until the runs folder or the shown run changes, idle polls start
+    // nothing. The folder's time is the one read before the poll, so a run that appeared
+    // while it ran is seen at the next tick.
+    const run = m?.run ?? null
+    const settled = run === shown ? before : `${before.split(':')[0]}:${(await stamp($, run)).split(':')[1] ?? ''}`
     // ultra-progress only knows what route last wrote: a run route was killed in, or that a
     // crash or a restart cut off, still reads as running. Check route's process is there.
     if (m && !m.finished && isStopped(m, await processGone($, m.run))) m = { ...m, stopped: true }
+    if (asked !== scope) return
+    quiet = before === '' ? null : settled
+    shown = run
     await update($, problem, () => (got.kind === 'missing' ? got.why : null))
-    await update($, model, () => m)
+    await update($, model, old => (asked === scope ? m : old))
+    if (asked !== scope) return
     live = isLive(m)
+    showing = isShown(m)
     await $.ui.status(statusText(m))
     let toasts: string[] = []
     await update($, seen, s => {
@@ -110,16 +179,29 @@ async function poll($: EngineInterface): Promise<void> {
   } catch {
     // The process could not be started or the state write raced: next tick.
   } finally {
-    busy = false
+    if (asked === scope) busy = false
   }
+}
+
+/** Show anyone's runs, or this session's only. What was on show is taken down first, so a poll that fails leaves nothing of the other choice. */
+async function choose($: EngineInterface, all: boolean): Promise<void> {
+  if (anySession === all) return
+  anySession = all
+  scope += 1
+  busy = live = showing = false
+  shown = quiet = null
+  errors = 0
+  await update($, model, () => null)
+  await update($, problem, () => null)
+  await $.ui.status(undefined)
 }
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'ultra-watch',
-      description: 'Watch the latest /ultra run live in a pane, like a workflow; "off" stops polling, the status line and toasts, "on" turns them back on',
-      argumentHint: '[on|off]',
+      description: 'Watch this window\'s /ultra run live in a pane, like a workflow; "all" also shows runs started in other windows, "mine" goes back; "off" stops polling, the status line and toasts, "on" turns them back on',
+      argumentHint: '[all|mine|on|off]',
     })
     void poll($)
     $.clock.every(POLL_MS, () => {
@@ -139,16 +221,19 @@ export const register: Register = on => {
     }
     if (arg === 'on') {
       await setOn($, true)
-      void poll($)
+      void poll($, true)
       return { text: 'ultra-watch is on: status line and toasts are back; /ultra-watch opens the pane.' }
     }
     if (!(await isOn($))) return { text: 'ultra-watch is off. Turn it on with /ultra-watch on.' }
+    if (arg === 'all' || arg === 'mine') await choose($, arg === 'all')
     await $.ui.open({ id: PANE, title: 'ULTRA' })
-    await poll($)
+    await poll($, true)
     const m = await read($, model)
     if (isShown(m)) return { text: `Watching /ultra run ${m.run} (${stateLabel(m)}).` }
     const why = await read($, problem)
-    return { text: why ?? 'No /ultra run right now; the pane fills in when one starts.' }
+    return { text: why ?? (anySession
+      ? 'No /ultra run right now; the pane fills in when one starts.'
+      : 'No /ultra run started from this window; the pane fills in when one starts here. /ultra-watch all shows other windows\' runs too.') }
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
@@ -161,7 +246,9 @@ export const register: Register = on => {
       return (
         <Box flexDirection="column" width={width}>
           <Text bold color="claude">ULTRA</Text>
-          <Text dimColor wrap="wrap">{why ?? 'No /ultra run found. Start one with /ultra; this pane fills in as it goes.'}</Text>
+          <Text dimColor wrap="wrap">{why ?? (anySession
+            ? 'No /ultra run found. Start one with /ultra; this pane fills in as it goes.'
+            : 'No /ultra run started from this window. Start one here with /ultra; /ultra-watch all shows other windows\' runs.')}</Text>
         </Box>
       )
     }

@@ -273,7 +273,8 @@ export function unitKey(u: UltraUnit): string {
   return `${u.state}|${cell(u, 'check')}|${cell(u, 'review')}|${u.findings.length}`
 }
 
-const FAILED_STATES = ['failed', 'conflict', 'unmerged', 'review failed']
+// 'open': the unit passes its check but a medium or high finding is left, so it is not in the result.
+const FAILED_STATES = ['failed', 'conflict', 'unmerged', 'review failed', 'open']
 
 /** The toasts a unit's change from `before` to now deserves, in the plugin's own words. */
 function unitToasts(u: UltraUnit, before: string | undefined): string[] {
@@ -418,7 +419,7 @@ export function diff(seen: Record<string, string>, m: UltraModel | null): { toas
  *
  * UV_OFFLINE keeps a poll to the cached `rich`, so it never waits on the network; `online`
  * lifts it once, for a machine whose cache does not have rich yet. $1 is the plugin's folder,
- * $2 the mode.
+ * $2 the mode, $3 the Claude Code session whose runs to show (empty: any session's).
  */
 export const FIND = [
   'export PATH="$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"',
@@ -427,16 +428,31 @@ export const FIND = [
   'for c in "$(command -v ultra-progress 2>/dev/null)" "$1/../../skill-ultra-progress/ultra_progress.py" \\',
   '    "$1/scripts/ultra_progress.py" "$plugins/marketplaces/route-skill/skill-ultra-progress/ultra_progress.py"; do',
   '  [ -n "$c" ] && [ -f "$c" ] || continue',
-  '  [ -x "$c" ] && exec "$c" --json',
-  '  exec uv run --quiet --script "$c" --json',
+  '  [ -x "$c" ] && exec "$c" --json ${3:+--session "$3"}',
+  '  exec uv run --quiet --script "$c" --json ${3:+--session "$3"}',
   'done',
   'echo "ultra-progress: not found" >&2',
   'exit 127',
 ].join('\n')
 
-/** The argv of one poll: the plugin's folder and whether uv may fetch. */
-export function pollArgv(root: string, online: boolean): string[] {
-  return ['/bin/sh', '-c', FIND, 'ultra-watch', root, online ? 'online' : 'offline']
+/**
+ * A session id safe to hand to the shell, or '' for none. route records the session that
+ * started a run (CLAUDE_CODE_SESSION_ID), and a window shows only its own session's runs.
+ */
+export function sessionArg(id: unknown): string {
+  return typeof id === 'string' && /^[\w-]{1,128}$/.test(id) ? id : ''
+}
+
+/**
+ * What a poll is taken to have answered when this window's session id cannot be read: no run.
+ * Without the id nothing can be told apart as this window's, and showing every window's runs
+ * is only for someone who asked (/ultra-watch all).
+ */
+export const NO_SESSION = { exitCode: 1, stdout: '', stderr: 'ultra-watch: no /ultra runs to show: this window\'s session id is not known' }
+
+/** The argv of one poll: the plugin's folder, whether uv may fetch, and whose runs to show ('' for anyone's). */
+export function pollArgv(root: string, online: boolean, session = ''): string[] {
+  return ['/bin/sh', '-c', FIND, 'ultra-watch', root, online ? 'online' : 'offline', sessionArg(session)]
 }
 
 /** Asks for one process's state and age; prints nothing (exit 1) when there is no such process. */
@@ -446,13 +462,37 @@ export function psArgv(pid: number): string[] {
   return ['/bin/sh', '-c', PS, 'ultra-watch', String(pid)]
 }
 
-/** Where route keeps a run's progress.json, found the way ultra-progress finds it; null when it cannot be. */
-export function progressPath(env: { HOME?: string; ROUTE_STATE_DIR?: string }, run: string): string | null {
-  if (!/^[\w.-]+$/.test(run) || run.startsWith('.')) return null
+/** The folder route keeps its /ultra runs in, one folder per run, found the way ultra-progress finds it; null when it cannot be. */
+export function ultraDir(env: { HOME?: string; ROUTE_STATE_DIR?: string }): string | null {
   const home = env.HOME ?? ''
   let dir = env.ROUTE_STATE_DIR || (home ? `${home}/.local/state/route` : '')
   if (dir === '~' || dir.startsWith('~/')) dir = home ? home + dir.slice(1) : ''
-  return dir ? `${dir.replace(/\/+$/, '')}/ultra/${run}/progress.json` : null
+  return dir ? `${dir.replace(/\/+$/, '')}/ultra` : null
+}
+
+/** Where route keeps a run's progress.json; null when it cannot be found. */
+export function progressPath(env: { HOME?: string; ROUTE_STATE_DIR?: string }, run: string): string | null {
+  if (!/^[\w.-]+$/.test(run) || run.startsWith('.')) return null
+  const dir = ultraDir(env)
+  return dir ? `${dir}/${run}/progress.json` : null
+}
+
+/** Idle polls still run after route's runs folder changes, so a run whose progress.json lands late is not missed. */
+export const SETTLE_POLLS = 3
+
+/**
+ * Whether an idle poll can be skipped without starting ultra-progress: no run is on the
+ * status line (`showing`: a live run, or one that ended in the last RECENT_SECS, whose age
+ * only a poll moves on), and neither route's runs folder (a new run adds a folder to it) nor
+ * the last run's progress.json has changed since the last poll that settled. `stamp` is those
+ * two modification times as read now ('' when they cannot be read, which never skips),
+ * `quiet` the stamp that poll left (null: none has settled yet), `settle` the polls still
+ * owed after a change. Returns whether to skip, and the polls owed after this one.
+ */
+export function idleSkip(stamp: string, quiet: string | null, settle: number, showing: boolean): { skip: boolean; settle: number } {
+  if (showing || stamp === '' || quiet === null) return { skip: false, settle: 0 }
+  if (stamp !== quiet) return { skip: false, settle: SETTLE_POLLS }
+  return settle > 0 ? { skip: false, settle: settle - 1 } : { skip: true, settle: 0 }
 }
 
 /** "2026-11-06T22:00:00.123456Z" (or with an offset) → ms since the epoch; null when unreadable. */
@@ -512,6 +552,8 @@ export function isStopped(m: UltraModel, gone: boolean | null): boolean {
 export const MISSING_TOOL = 'ultra-progress is not installed. It ships with route-skill: link ' +
   'skill-ultra-progress/ultra_progress.py into ~/.local/bin as ultra-progress (see the route-skill README).'
 export const MISSING_UV = 'ultra-progress needs uv on PATH: https://docs.astral.sh/uv/'
+export const OLD_TOOL = 'ultra-progress is too old to show only this window\'s runs. Update route-skill ' +
+  '(the copy on PATH is used first), then /ultra-watch again.'
 export const NO_RICH = 'ultra-progress could not fetch its one dependency (rich). Run `ultra-progress --once` ' +
   'in a terminal once, then it works offline.'
 
@@ -535,6 +577,7 @@ export function classify(r: { exitCode: number; stdout: string; stderr: string }
   const said = `${r.stderr}\n${r.stdout}`
   if (/no \/ultra runs/.test(said)) return { kind: 'none' }
   if (/network (was|is) disabled|not found in the cache|--offline/i.test(said)) return { kind: 'offline' }
+  if (/unrecognized arguments: --session/.test(said)) return { kind: 'missing', why: OLD_TOOL }
   if (r.exitCode === 127) return { kind: 'missing', why: /ultra-progress: not found/.test(said) ? MISSING_TOOL : MISSING_UV }
   const line = said.split('\n').map(s => s.trim()).find(Boolean) ?? `exit ${r.exitCode}`
   return { kind: 'error', why: line.slice(0, 200) }

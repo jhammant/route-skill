@@ -1,8 +1,10 @@
 """``route ultra`` end to end, with shell scripts standing in for every model.
 
 The fake arm reads its role off the prompt it is given: a planner prompt gets
-the manifest from a file, a review prompt gets findings from a file, and worker
-and fixer prompts carry ``ultra-fake: write PATH CONTENT`` instructions. Nothing
+the manifest from a file, a review prompt gets findings from a file (a numbered
+file for a unit's nth review, when there is one, with any new test files that
+review writes), and worker and fixer prompts
+carry ``ultra-fake: write PATH CONTENT`` instructions. Nothing
 here reaches a network or a real model; quota is monkeypatched.
 """
 
@@ -10,11 +12,13 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import textwrap
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -44,13 +48,17 @@ if [ "$role" = planner ]; then
   echo "Thinking about the repo..."; echo "ULTRA-MANIFEST-BEGIN"; cat "$plan"; echo "ULTRA-MANIFEST-END"; exit 0
 fi
 if [ "$role" = reviewer ]; then
-  findings="$FAKE_DIR/findings-$unit.json"
+  n=$(cat "$FAKE_DIR/reviews-$unit.count" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$FAKE_DIR/reviews-$unit.count"
+  findings="$FAKE_DIR/findings-$unit-$n.json"; [ -f "$findings" ] || findings="$FAKE_DIR/findings-$unit.json"
+  [ -d "$FAKE_DIR/review-tests-$unit-$n" ] && cp -R "$FAKE_DIR/review-tests-$unit-$n/." tests/
   echo "ULTRA-FINDINGS-BEGIN"; if [ -f "$findings" ]; then cat "$findings"; else echo "[]"; fi; echo "ULTRA-FINDINGS-END"; exit 0
 fi
 verb=write; [ "$role" = fixer ] && verb=fix; [ "$role" = merger ] && verb=merge
 printf '%s\n' "$prompt" | grep -o "ultra-fake: $verb [^ ]* [^ ]*" | sort -u | while read -r _ _ path content; do
   mkdir -p "$(dirname "$path")"; printf '%s\n' "$content" > "$path"
 done
+# A model that reaches its usage cap part of the way through: what it wrote stays in the tree.
+if [ -f "$FAKE_DIR/cap-after-$role" ]; then cat "$FAKE_DIR/cap-after-$role"; exit 1; fi
 # A worker that commits for itself, artefacts and all, like a real model running `git add -A`.
 check=$(printf '%s\n' "$prompt" | grep -o "ultra-fake: selfcommit [^ ]*" | head -1 | cut -d' ' -f3)
 if [ "$role" = worker ] && [ -n "$check" ]; then
@@ -170,6 +178,39 @@ def git(repo, *args):
 def latest_run():
     [path] = list((state_dir() / "ultra").glob("*/summary.json"))
     return json.loads(path.read_text()), path.parent
+
+
+def fixable(*numbers, severity="medium"):
+    """Findings a fixer can repair: each names the file whose absence its repro reports."""
+    return [{"title": f"defect {n}", "severity": severity, "detail": f"ultra-fake: fix fix-{n}.txt done",
+             "repro": f"bash tests/repro_{n}.sh"} for n in numbers]
+
+
+def add_repros(repo, count):
+    """Commit ``count`` repro scripts to the base; each fails until its own file exists."""
+    for n in range(1, count + 1):
+        (repo / "tests" / f"repro_{n}.sh").write_text(f"#!/bin/sh\ntest -s fix-{n}.txt\n")
+    git(repo, "add", "tests")
+    git(repo, "commit", "-q", "-m", "repro scripts")
+
+
+SUITE = "for t in tests/new_*.sh; do [ -e \"$t\" ] || continue; sh \"$t\" || exit 1; done"
+
+
+def add_suite(repo):
+    """A check that runs every tests/new_*.sh, as `pytest tests/` runs every test file."""
+    (repo / "tests" / "suite.sh").write_text(f"#!/bin/sh\n{SUITE}\n")
+    (repo / "tests" / "suite_goal.sh").write_text(f"#!/bin/sh\n{SUITE}\ntest -s alpha.txt && test -s beta.txt\n")
+    git(repo, "add", "tests")
+    git(repo, "commit", "-q", "-m", "suite checks")
+
+
+def review_writes(fake, unit_id, nth, name, body, findings):
+    """The unit's nth review adds tests/NAME and reports ``findings``."""
+    folder = fake / f"review-tests-{unit_id}-{nth}"
+    folder.mkdir()
+    (folder / name).write_text(f"#!/bin/sh\n{body}\n")
+    (fake / f"findings-{unit_id}-{nth}.json").write_text(json.dumps(findings))
 
 
 def settle_recorder(monkeypatch):
@@ -376,11 +417,11 @@ def test_fix_loop_stops_after_two_passes_and_escalates_the_fixer(repo, fake):
         {"title": "alpha never fixed", "severity": "high", "detail": "unfixable", "repro": "bash tests/repro_alpha.sh"}]))
     # Act
     rc = run_ultra("Create two files", repo=str(repo), host="claude")
-    # Assert: two passes, author then the other family, then the unit fails and is not merged.
+    # Assert: two passes, author then the other family; nothing improved, so no third, and it is not merged.
     summary, run_dir = latest_run()
     assert rc == 1
     alpha = next(row for row in summary["units"] if row["id"] == "alpha")
-    assert alpha["state"] == "failed" and alpha["fix_passes"] == 2 and "confirmed finding" in alpha["reason"]
+    assert alpha["state"] == "open" and alpha["fix_passes"] == 2 and "confirmed finding" in alpha["reason"]
     fixers = [binary for binary, role, who, _ in calls(fake) if role == "fixer" and who == "alpha"]
     assert fixers == ["fake-anthropic", "fake-openai"]
     assert (run_dir / "logs" / "fix-alpha-2.log").is_file() and not (run_dir / "logs" / "fix-alpha-3.log").exists()
@@ -468,8 +509,798 @@ def test_new_confirmed_bug_at_final_review_blocks_merge(repo, fake):
     alpha = summary["units"][0]
     assert rc == 1 and summary["integration"]["merged"] == ["beta"]
     assert alpha["fix_passes"] == 2 and alpha["confirmed_findings"] == 2
-    assert alpha["state"] == "failed" and "confirmed finding" in alpha["reason"]
+    assert alpha["state"] == "open" and "confirmed finding" in alpha["reason"]
     assert cli.Stats().decisions()[0]["final_score"] == 0
+
+
+# -- what is kept when findings are left ---------------------------------------
+
+def test_a_unit_whose_reviews_keep_finding_fewer_bugs_earns_more_passes_and_merges(repo, fake, monkeypatch):
+    # Arrange: alpha's four reviews find 5, 3, 1 and 0 bugs; every fix repairs what it was shown.
+    add_repros(repo, 9)
+    write_plan(fake, plan(two_units()))
+    for nth, numbers in enumerate([(1, 2, 3, 4, 5), (6, 7, 8), (9,), ()], 1):
+        (fake / f"findings-alpha-{nth}.json").write_text(json.dumps(fixable(*numbers)))
+    settles = settle_recorder(monkeypatch)
+
+    # Act
+    rc = run_ultra("Create two files", repo=repo)
+
+    # Assert: a third pass was earned, the last review was clean, and the unit is in the result.
+    summary, run_dir = latest_run()
+    alpha = summary["units"][0]
+    assert rc == 0, (run_dir / "summary.md").read_text()
+    assert summary["integration"]["merged"] == ["alpha", "beta"]
+    assert alpha["state"] == "merged" and alpha["fix_passes"] == 3 and alpha["confirmed_findings"] == 9
+    assert alpha["open_findings"] == [] and summary["open"] is None
+    assert [role for _, role, who, _ in calls(fake) if who == "alpha"] == [
+        "worker", "reviewer", "fixer", "reviewer", "fixer", "reviewer", "fixer", "reviewer"]
+    assert all("--merged" in argv for argv in settles)
+    assert cli.Stats().decisions()[0]["final_score"] == 0.1
+
+
+def test_a_unit_that_stops_improving_gets_no_extra_pass(repo, fake):
+    # Arrange: three bugs, then three different ones, then three more: never fewer.
+    add_repros(repo, 9)
+    write_plan(fake, plan(two_units()))
+    for nth, numbers in enumerate([(1, 2, 3), (4, 5, 6), (7, 8, 9)], 1):
+        (fake / f"findings-alpha-{nth}.json").write_text(json.dumps(fixable(*numbers)))
+
+    # Act
+    rc = run_ultra("Create two files", repo=repo)
+
+    # Assert
+    summary, _ = latest_run()
+    alpha = summary["units"][0]
+    assert rc == 1 and alpha["fix_passes"] == 2 and alpha["state"] == "open"
+    assert summary["integration"]["merged"] == ["beta"]
+
+
+def test_extra_passes_stop_at_four_even_while_improving(repo, fake):
+    # Arrange: 5, 4, 3, 2, then 1 bug: better every time, and still not clean after four passes.
+    add_repros(repo, 15)
+    write_plan(fake, plan(two_units()))
+    for nth, numbers in enumerate([(1, 2, 3, 4, 5), (6, 7, 8, 9), (10, 11, 12), (13, 14), (15,)], 1):
+        (fake / f"findings-alpha-{nth}.json").write_text(json.dumps(fixable(*numbers)))
+
+    # Act
+    rc = run_ultra("Create two files", repo=repo)
+
+    # Assert
+    summary, run_dir = latest_run()
+    alpha = summary["units"][0]
+    assert rc == 1 and alpha["fix_passes"] == 4 and alpha["state"] == "open"
+    assert [finding["title"] for finding in alpha["open_findings"]] == ["defect 15"]
+    assert not (run_dir / "logs" / "fix-alpha-5.log").exists()
+
+
+def test_only_low_findings_left_merges_the_unit_and_lists_them_as_a_partial(repo, fake, monkeypatch):
+    # Arrange: a low finding no fixer can repair; the unit's check passes throughout.
+    write_plan(fake, plan(two_units()))
+    (fake / "findings-alpha.json").write_text(json.dumps([
+        {"title": "alpha wording", "severity": "low", "detail": "unfixable", "repro": "bash tests/repro_alpha.sh"}]))
+    settles = settle_recorder(monkeypatch)
+
+    # Act
+    rc = run_ultra("Create two files", repo=repo)
+
+    # Assert: merged and listed, but the run is not clean and the model gets no win for it.
+    summary, run_dir = latest_run()
+    alpha, beta = summary["units"]
+    assert rc == 1 and summary["exit_code"] == 1
+    assert summary["integration"]["merged"] == ["alpha", "beta"] and summary["integration"]["goal_check_passed"]
+    assert alpha["state"] == "merged" and alpha["fix_passes"] == 2
+    assert alpha["open_findings"] == [{"title": "alpha wording", "severity": "low", "detail": "unfixable",
+                                       "repro": "bash tests/repro_alpha.sh"}]
+    assert beta["open_findings"] == [] and summary["open"] is None
+    assert git(repo, "show", f"ultra/{summary['run_id']}:alpha.txt") == "alpha\n"
+    text = (run_dir / "summary.md").read_text()
+    assert "1 low finding left open" in text
+    assert "- alpha (merged) [low] alpha wording: `bash tests/repro_alpha.sh`" in text
+    assert summary["merge_command"] == f"git merge --no-ff ultra/{summary['run_id']}"
+    by_decision = {argv[argv.index("--decision") + 1]: argv for argv in settles}
+    assert "--merged" not in by_decision[alpha["decision_id"]] and "--abandoned" not in by_decision[alpha["decision_id"]]
+    assert "--merged" in by_decision[beta["decision_id"]]
+    decision = cli.Stats().decision(alpha["decision_id"])
+    assert decision["status"] == "graded" and decision["final_score"] == 0.2 and decision["fix_passes"] == 2
+    assert not {"accepted", "merged"} & set(decision["outcome_events"])
+
+
+def test_a_partial_after_three_passes_records_three_and_still_scores_above_abandoned(repo, fake):
+    # Arrange: low findings going 3, 2, 1, 1: a third pass is earned, and one finding is left.
+    add_repros(repo, 7)
+    write_plan(fake, plan(two_units()))
+    for nth, numbers in enumerate([(1, 2, 3), (4, 5), (6,), (7,)], 1):
+        (fake / f"findings-alpha-{nth}.json").write_text(json.dumps(fixable(*numbers, severity="low")))
+
+    # Act
+    rc = run_ultra("Create two files", repo=repo)
+
+    # Assert
+    summary, _ = latest_run()
+    alpha = summary["units"][0]
+    decision = cli.Stats().decision(alpha["decision_id"])
+    assert rc == 1 and alpha["state"] == "merged" and alpha["fix_passes"] == 3
+    assert decision["fix_passes"] == 3 and decision["final_score"] == 0.05 and decision["status"] == "graded"
+
+
+def test_low_findings_do_not_merge_a_fix_that_no_reviewer_has_seen(repo, fake):
+    # Arrange: the fixer changes alpha without repairing the low finding, and the reviewer
+    # crashes when it is asked to look at what the fixer left.
+    alpha = unit("alpha", touches=["alpha.txt"], write="alpha.txt alpha", fix="alpha.txt changed")
+    write_plan(fake, plan([alpha, two_units()[1]]))
+    (fake / "findings-alpha.json").write_text(json.dumps([
+        {"title": "alpha wording", "severity": "low", "detail": "unfixable", "repro": "bash tests/repro_alpha.sh"}]))
+    for name in ("fake-anthropic", "fake-openai"):
+        script = fake / name
+        script.write_text(script.read_text().replace('  findings=', '  grep -qs changed alpha.txt && exit 1\n  findings=', 1))
+
+    # Act
+    rc = run_ultra("Create two files", repo=repo)
+
+    # Assert: a reviewer that did not answer has not cleared the fix.
+    summary, _ = latest_run()
+    alpha = summary["units"][0]
+    assert rc == 1 and summary["integration"]["merged"] == ["beta"]
+    assert alpha["state"] == "review failed" and summary["open"] is None
+
+
+def test_a_high_finding_from_the_last_review_is_not_lost_behind_a_low_one_with_the_same_repro(repo, fake):
+    # Arrange: the fixer changes alpha without repairing it, so it is reviewed once more; that
+    # review confirms the low finding again and a high one that the same command shows.
+    alpha = unit("alpha", touches=["alpha.txt"], write="alpha.txt alpha", fix="alpha.txt changed")
+    write_plan(fake, plan([alpha, two_units()[1]]))
+    low = {"title": "alpha wording", "severity": "low", "detail": "unfixable", "repro": "bash tests/repro_alpha.sh"}
+    high = {"title": "data loss", "severity": "high", "detail": "unfixable", "repro": "bash tests/repro_alpha.sh"}
+    (fake / "findings-alpha-1.json").write_text(json.dumps([low]))
+    (fake / "findings-alpha-2.json").write_text(json.dumps([{**low, "severity": "medium"}, high]))
+
+    # Act
+    rc = run_ultra("Create two files", repo=repo)
+
+    # Assert: the worse grading of the repeated finding and the new one both count.
+    summary, _ = latest_run()
+    alpha = summary["units"][0]
+    assert rc == 1 and summary["integration"]["merged"] == ["beta"]
+    assert alpha["state"] == "open" and "1 high, 1 medium" in alpha["reason"]
+    assert alpha["open_findings"] == [{**low, "severity": "medium"}, high]
+    assert summary["open"]["merged"] == ["alpha"]
+
+
+def test_the_reviewers_tests_stay_out_of_a_result_that_has_a_low_finding_left(repo, fake, monkeypatch):
+    # Arrange: alpha's check and the goal check run every tests/new_*.sh. Each of three reviews
+    # adds one failing test with a low finding; each fix repairs the one it was shown.
+    add_suite(repo)
+    units = [unit("alpha", touches=["alpha.txt"], write="alpha.txt alpha", check="bash tests/suite.sh"),
+             two_units()[1]]
+    write_plan(fake, plan(units, goal_check="bash tests/suite_goal.sh"))
+    for nth in (1, 2, 3):
+        review_writes(fake, "alpha", nth, f"new_{nth}.sh", f"test -s fix-{nth}.txt", [
+            {"title": f"defect {nth}", "severity": "low", "detail": f"ultra-fake: fix fix-{nth}.txt done",
+             "repro": f"bash tests/new_{nth}.sh"}])
+    settles = settle_recorder(monkeypatch)
+
+    # Act
+    rc = run_ultra("Create two files", repo=repo)
+
+    # Assert: alpha merges without the tests reviewers added, so the goal check passes and beta keeps its credit.
+    summary, run_dir = latest_run()
+    alpha, beta = summary["units"]
+    result = f"ultra/{summary['run_id']}"
+    assert rc == 1 and summary["integration"]["merged"] == ["alpha", "beta"]
+    assert summary["integration"]["goal_check_passed"] and summary["integration"]["fix"] is None
+    assert [finding["title"] for finding in alpha["open_findings"]] == ["defect 3"]
+    on_result = git(repo, "ls-tree", "-r", "--name-only", result).split()
+    assert not [path for path in on_result if path.startswith("tests/new_")]
+    aside = alpha["tests_left_out"]
+    assert aside["paths"] == ["tests/new_1.sh", "tests/new_2.sh", "tests/new_3.sh"]
+    assert "test -s fix-3.txt" in git(repo, "show", f"{aside['from']}:tests/new_3.sh")
+    assert alpha["result_sha"] == git(repo, "rev-parse", alpha["branch"]).strip()
+    assert git(repo, "diff", "--name-only", aside["from"], alpha["result_sha"]).split() == aside["paths"]
+    text = (run_dir / "summary.md").read_text()
+    assert f"`git checkout {aside['from'][:12]} -- tests/new_1.sh tests/new_2.sh tests/new_3.sh`" in text
+    by_decision = {argv[argv.index("--decision") + 1]: argv for argv in settles}
+    assert "--merged" in by_decision[beta["decision_id"]]
+    assert cli.Stats().decision(beta["decision_id"])["final_score"] == 1.0
+    assert cli.Stats().decision(alpha["decision_id"])["final_score"] > 0
+
+
+def test_a_failing_test_the_last_review_added_without_naming_it_stays_out_of_the_result(repo, fake):
+    # Arrange: two fixes each clear what they were shown. The review of the second adds a failing
+    # test next to a low finding whose repro is another command; no pass is left to run the check again.
+    add_suite(repo)
+    add_repros(repo, 3)
+    units = [unit("alpha", touches=["alpha.txt"], write="alpha.txt alpha", check="bash tests/suite.sh"),
+             two_units()[1]]
+    write_plan(fake, plan(units, goal_check="bash tests/suite_goal.sh"))
+    for nth in (1, 2):
+        (fake / f"findings-alpha-{nth}.json").write_text(json.dumps(fixable(nth, severity="low")))
+    review_writes(fake, "alpha", 3, "new_stray.sh", "false", fixable(3, severity="low"))
+
+    # Act
+    rc = run_ultra("Create two files", repo=repo)
+
+    # Assert: the check is run again on the commit that would merge, and the test goes no further.
+    summary, _ = latest_run()
+    alpha = summary["units"][0]
+    assert rc == 1 and summary["integration"]["merged"] == ["alpha", "beta"]
+    assert summary["integration"]["goal_check_passed"]
+    assert alpha["state"] == "merged" and [finding["title"] for finding in alpha["open_findings"]] == ["defect 3"]
+    assert alpha["tests_left_out"]["paths"] == ["tests/new_stray.sh"]
+    assert "tests/new_stray.sh" not in git(repo, "ls-tree", "-r", "--name-only", f"ultra/{summary['run_id']}").split()
+
+
+@pytest.mark.parametrize("reviewer_adds_a_test", [False, True])
+def test_a_check_that_moves_the_branch_does_not_get_the_unit_reported_as_merged(repo, fake, reviewer_adds_a_test):
+    # Arrange: from the last review on, alpha's check resets the branch it runs on and still passes.
+    (repo / "tests" / "check_resets.sh").write_text(
+        f'#!/bin/sh\n[ "$(cat {fake}/reviews-alpha.count 2>/dev/null || echo 0)" -ge 3 ] && git reset -q --hard main\nexit 0\n')
+    git(repo, "add", "tests")
+    git(repo, "commit", "-q", "-m", "a check that resets the branch")
+    add_repros(repo, 3)
+    units = [unit("alpha", touches=["alpha.txt"], write="alpha.txt alpha", check="bash tests/check_resets.sh"),
+             two_units()[1]]
+    write_plan(fake, plan(units, goal_check="bash tests/check_beta.sh"))
+    for nth in (1, 2):
+        (fake / f"findings-alpha-{nth}.json").write_text(json.dumps(fixable(nth, severity="low")))
+    if reviewer_adds_a_test:
+        review_writes(fake, "alpha", 3, "new_stray.sh", "false", fixable(3, severity="low"))
+    else:
+        (fake / "findings-alpha-3.json").write_text(json.dumps(fixable(3, severity="low")))
+
+    # Act
+    rc = run_ultra("Create two files", repo=repo)
+
+    # Assert: alpha is not called merged, and its work still stands on its own branch.
+    summary, _ = latest_run()
+    alpha = summary["units"][0]
+    assert rc == 1 and summary["integration"]["merged"] == ["beta"] and alpha["state"] == "failed"
+    assert alpha["reason"] == "the unit could not be kept: its check moved the branch it ran on"
+    assert git(repo, "show", f"{alpha['branch']}:alpha.txt") == "alpha\n"
+
+
+def test_a_unit_whose_check_fails_after_its_last_review_is_not_kept(repo, fake):
+    # Arrange: as above, but the last finding is a high one, so alpha would be kept with the
+    # reviewer's test, and from that review on its check fails with or without that test (the
+    # test leaves a marker that the check also looks for).
+    add_suite(repo)
+    add_repros(repo, 3)
+    marker = fake / "broken"
+    (repo / "tests" / "suite_marker.sh").write_text(f"#!/bin/sh\n{SUITE}\ntest ! -e {marker}\n")
+    git(repo, "add", "tests")
+    git(repo, "commit", "-q", "-m", "a check that a marker breaks")
+    units = [unit("alpha", touches=["alpha.txt"], write="alpha.txt alpha", check="bash tests/suite_marker.sh"),
+             two_units()[1]]
+    write_plan(fake, plan(units, goal_check="bash tests/check_beta.sh"))
+    for nth in (1, 2):
+        (fake / f"findings-alpha-{nth}.json").write_text(json.dumps(fixable(nth, severity="low")))
+    review_writes(fake, "alpha", 3, "new_stray.sh", f"touch {marker}; false", fixable(3, severity="high"))
+
+    # Act
+    rc = run_ultra("Create two files", repo=repo)
+
+    # Assert: its check does not pass on the commit it would be kept at, so it is neither merged nor open.
+    summary, _ = latest_run()
+    alpha = summary["units"][0]
+    assert rc == 1 and summary["integration"]["merged"] == ["beta"] and summary["open"] is None
+    assert alpha["state"] == "failed" and alpha["fix_passes"] == 2
+    assert alpha["reason"] == "check exit 1 after the last review; 1 confirmed finding(s) remain"
+    assert git(repo, "status", "--porcelain") == ""
+    assert "tests/new_stray.sh" in git(repo, "ls-tree", "-r", "--name-only", alpha["branch"]).split()
+
+
+WEEKLY_LIMIT = "You've hit your weekly limit · resets Nov 24 at 9am (Europe/London).\n"
+
+
+def test_a_failing_review_test_that_only_the_goal_check_runs_stays_out_of_the_result(repo, fake, monkeypatch):
+    # Arrange: alpha's own check does not run the test the review adds, the goal check does, and
+    # the finding's command runs the whole suite instead of naming the file.
+    add_suite(repo)
+    write_plan(fake, plan(two_units(), goal_check="bash tests/suite_goal.sh"))
+    review_writes(fake, "alpha", 1, "new_edge case.sh", "false", [
+        {"title": "edge case", "severity": "low", "detail": "unfixable", "repro": "bash tests/suite.sh"}])
+    settle_recorder(monkeypatch)
+
+    # Act
+    rc = run_ultra("Create two files", repo=repo)
+
+    # Assert: the failing test is not in the result, so the goal check passes and beta keeps its credit.
+    summary, run_dir = latest_run()
+    alpha, beta = summary["units"]
+    assert rc == 1 and summary["integration"]["merged"] == ["alpha", "beta"]
+    assert summary["integration"]["goal_check_passed"] and summary["integration"]["fix"] is None
+    aside = alpha["tests_left_out"]
+    assert aside["paths"] == ["tests/new_edge case.sh"]
+    assert "new_edge" not in git(repo, "ls-tree", "-r", "--name-only", f"ultra/{summary['run_id']}")
+    assert f"`git checkout {aside['from'][:12]} -- 'tests/new_edge case.sh'`" in (run_dir / "summary.md").read_text()
+    assert cli.Stats().decision(beta["decision_id"])["final_score"] == 1.0
+    assert cli.Stats().decision(alpha["decision_id"])["final_score"] > 0
+
+
+def test_what_a_fixer_wrote_before_its_usage_cap_never_reaches_the_result(repo, fake):
+    # Arrange: every fixer rewrites alpha.txt, adds a file, and then answers with a usage cap.
+    add_suite(repo)
+    alpha = unit("alpha", touches=["alpha.txt"], write="alpha.txt alpha", fix="alpha.txt half-done-unreviewed")
+    write_plan(fake, plan([alpha, two_units()[1]], goal_check="bash tests/suite_goal.sh"))
+    review_writes(fake, "alpha", 1, "new_1.sh", "grep -q fixed alpha.txt", [
+        {"title": "alpha wording", "severity": "low", "detail": "ultra-fake: fix scratch.txt half-done",
+         "repro": "bash tests/new_1.sh"}])
+    (fake / "cap-after-fixer").write_text(WEEKLY_LIMIT)
+
+    # Act
+    rc = run_ultra("Create two files", repo=repo)
+
+    # Assert: alpha is kept as it was reviewed. Nothing the capped fixers left is committed or checked.
+    summary, _ = latest_run()
+    alpha = summary["units"][0]
+    result = f"ultra/{summary['run_id']}"
+    assert [call[1] for call in calls(fake)].count("fixer") >= 1
+    assert rc == 1 and summary["integration"]["merged"] == ["alpha", "beta"] and alpha["fix_passes"] == 0
+    assert git(repo, "show", f"{result}:alpha.txt") == "alpha\n"
+    assert "scratch.txt" not in git(repo, "ls-tree", "-r", "--name-only", result).split()
+    aside = alpha["tests_left_out"]
+    assert git(repo, "diff", "--name-only", aside["from"], alpha["result_sha"]).split() == ["tests/new_1.sh"]
+
+
+@pytest.mark.parametrize("wrote", ["undone", ""])
+def test_a_commit_a_fixer_made_before_its_usage_cap_never_reaches_the_result(repo, fake, wrote):
+    # Arrange: the first pass repairs a high finding and leaves a low one. In the second pass the
+    # only fixer undoes that repair (or empties the file alpha's check needs), commits it itself
+    # and then answers with a usage cap. The reviewer has nothing more to say.
+    write_plan(fake, plan(two_units()))
+    low = {"title": "alpha wording", "severity": "low", "detail": "unfixable", "repro": "bash tests/fails_goal.sh"}
+    (fake / "findings-alpha-1.json").write_text(json.dumps([
+        {"title": "data loss", "severity": "high", "detail": "ultra-fake: fix alpha.txt fixed",
+         "repro": "bash tests/repro_alpha.sh"}, low]))
+    (fake / "cap").write_text(WEEKLY_LIMIT)
+    script = fake / "fake-anthropic"
+    script.write_text(script.read_text().replace("verb=write;", f"""case "$prompt" in *"Fix pass 2"*)
+  printf '{wrote}' > alpha.txt; git commit -q -a -m "half a fix"; cat "$FAKE_DIR/cap"; exit 1 ;; esac
+verb=write;""", 1))
+
+    # Act
+    rc = run_ultra("Create two files", repo=repo, pin=["claude-work"])
+
+    # Assert: alpha is kept as the first pass left it, with the repair, and only the low finding is open.
+    summary, _ = latest_run()
+    alpha = summary["units"][0]
+    assert [call[1] for call in calls(fake)].count("fixer") == 2
+    assert rc == 1 and alpha["state"] == "merged" and alpha["fix_passes"] == 1, alpha["reason"]
+    assert alpha["open_findings"] == [low]
+    assert git(repo, "show", f"ultra/{summary['run_id']}:alpha.txt") == "fixed\n"
+    assert "half a fix" not in git(repo, "log", "--format=%s", alpha["branch"])
+
+
+def test_a_check_that_switches_branch_never_costs_that_branch_a_commit(repo, fake):
+    # Arrange: once the reviewers' test is gone, alpha's check moves its worktree to a branch of
+    # somebody else's and fails there.
+    git(repo, "checkout", "-q", "-b", "precious")
+    (repo / "precious.txt").write_text("work\n")
+    git(repo, "add", "precious.txt")
+    git(repo, "commit", "-q", "-m", "precious work")
+    precious = git(repo, "rev-parse", "precious").strip()
+    git(repo, "checkout", "-q", "main")
+    (repo / "tests" / "check_switches.sh").write_text(
+        "#!/bin/sh\n[ -e tests/new_1.sh ] || [ ! -e ../../../reviewed ] || { git checkout -q precious; exit 1; }\n"
+        "test -s alpha.txt\n".replace("../../../reviewed", str(fake / "reviews-alpha.count")))
+    git(repo, "add", "tests")
+    git(repo, "commit", "-q", "-m", "a check that switches branch")
+    units = [unit("alpha", touches=["alpha.txt"], write="alpha.txt alpha", check="bash tests/check_switches.sh"),
+             two_units()[1]]
+    write_plan(fake, plan(units, goal_check="bash tests/check_beta.sh"))
+    review_writes(fake, "alpha", 1, "new_1.sh", "false", [
+        {"title": "alpha wording", "severity": "low", "detail": "unfixable", "repro": "bash tests/new_1.sh"}])
+
+    # Act
+    rc = run_ultra("Create two files", repo=repo)
+
+    # Assert: alpha is not kept, and the other branch still has its work.
+    summary, _ = latest_run()
+    alpha = summary["units"][0]
+    assert git(repo, "rev-parse", "precious").strip() == precious
+    assert rc == 1 and alpha["state"] == "failed" and "refs/heads/precious" in alpha["reason"]
+    assert summary["integration"]["merged"] == ["beta"]
+
+
+def test_what_a_check_rewrites_before_the_last_review_stays_out_of_the_result(repo, fake):
+    # Arrange: alpha's check appends to the tracked shared.txt on every run. The fix leaves a low
+    # finding, so the check runs once more and then a last review adds a test.
+    (repo / "tests" / "check_appends.sh").write_text("#!/bin/sh\necho run >> shared.txt\ntest -s alpha.txt\n")
+    git(repo, "add", "tests")
+    git(repo, "commit", "-q", "-m", "a check that rewrites a tracked file")
+    units = [unit("alpha", touches=["alpha.txt"], write="alpha.txt alpha", fix="alpha.txt changed",
+                  check="bash tests/check_appends.sh"), two_units()[1]]
+    write_plan(fake, plan(units))
+    low = {"title": "alpha wording", "severity": "low", "detail": "unfixable", "repro": "bash tests/repro_alpha.sh"}
+    (fake / "findings-alpha-1.json").write_text(json.dumps([low]))
+    review_writes(fake, "alpha", 2, "new_1.sh", "false", [low])
+
+    # Act
+    rc = run_ultra("Create two files", repo=repo)
+
+    # Assert: the commit that carries the reviewer's test holds that test and nothing else.
+    summary, _ = latest_run()
+    alpha = summary["units"][0]
+    [carried] = git(repo, "log", "--format=%H", "--grep=review tests", alpha["branch"]).split()
+    assert git(repo, "diff", "--name-only", f"{carried}^", carried).split() == ["tests/new_1.sh"]
+    assert rc == 1 and alpha["state"] == "merged" and alpha["open_findings"] == [low], alpha["reason"]
+    assert (git(repo, "show", f"ultra/{summary['run_id']}:shared.txt") == git(repo, "show", f"{carried}^:shared.txt"))
+
+
+def test_the_last_review_is_confirmed_on_the_commit_and_not_on_what_a_check_left(repo, fake):
+    # Arrange: alpha's check appends a line to the tracked shared.txt on every run. Building and two
+    # fix passes commit four lines; the check before the last review leaves a fifth in the tree
+    # only. The high finding of that review shows on the commit and is hidden by the fifth line.
+    (repo / "tests" / "check_appends.sh").write_text("#!/bin/sh\necho run >> shared.txt\ntest -s alpha.txt\n")
+    (repo / "tests" / "repro_lines.sh").write_text("#!/bin/sh\ntest $(wc -l < shared.txt) -ge 5\n")
+    git(repo, "add", "tests")
+    git(repo, "commit", "-q", "-m", "a check that rewrites a tracked file")
+    units = [unit("alpha", touches=["alpha.txt"], write="alpha.txt alpha", fix="alpha.txt changed",
+                  check="bash tests/check_appends.sh"), two_units()[1]]
+    write_plan(fake, plan(units, goal_check="bash tests/check_beta.sh"))
+    low = {"title": "alpha wording", "severity": "low", "detail": "unfixable", "repro": "bash tests/repro_alpha.sh"}
+    high = {"title": "data loss", "severity": "high", "detail": "unfixable", "repro": "bash tests/repro_lines.sh"}
+    (fake / "findings-alpha-1.json").write_text(json.dumps([low]))
+    (fake / "findings-alpha-2.json").write_text(json.dumps([high]))
+
+    # Act
+    rc = run_ultra("Create two files", repo=repo)
+
+    # Assert
+    summary, _ = latest_run()
+    alpha = summary["units"][0]
+    assert git(repo, "show", f"{alpha['branch']}:shared.txt").count("\n") == 4
+    assert rc == 1 and alpha["state"] == "open" and alpha["open_findings"] == [low, high], alpha["reason"]
+    assert summary["integration"]["merged"] == ["beta"]
+
+
+def test_a_replacement_fixer_answers_for_what_the_capped_one_committed(repo, fake):
+    # Arrange: the first pass repairs a high finding and leaves a low one. In the second pass the
+    # first fixer undoes that repair, commits it and reaches its cap; the next one changes nothing.
+    write_plan(fake, plan(two_units(), goal_check="bash tests/check_beta.sh"))
+    low = {"title": "alpha wording", "severity": "low", "detail": "unfixable", "repro": "bash tests/fails_goal.sh"}
+    high = {"title": "data loss", "severity": "high", "detail": "ultra-fake: fix alpha.txt fixed",
+            "repro": "bash tests/repro_alpha.sh"}
+    (fake / "findings-alpha-1.json").write_text(json.dumps([high, low]))
+    (fake / "cap").write_text(WEEKLY_LIMIT)
+    for name in ("fake-anthropic", "fake-openai"):
+        script = fake / name
+        script.write_text(script.read_text().replace("verb=write;", """case "$prompt" in *"Fix pass 2"*)
+  [ ! -e "$FAKE_DIR/capped" ] || exit 0
+  touch "$FAKE_DIR/capped"; printf undone > alpha.txt; git commit -q -a -m "half a fix"; cat "$FAKE_DIR/cap"; exit 1 ;; esac
+verb=write;""", 1))
+
+    # Act
+    rc = run_ultra("Create two files", repo=repo)
+
+    # Assert: every finding ever confirmed is run again after the pass, so the undone repair shows.
+    summary, _ = latest_run()
+    alpha = summary["units"][0]
+    assert [call[1] for call in calls(fake)].count("fixer") == 3
+    assert rc == 1 and "alpha" not in summary["integration"]["merged"]
+    assert high in alpha["open_findings"], alpha
+
+
+def test_the_summary_lists_every_open_finding(repo, fake):
+    # Arrange: more low findings than fit a short list; the skill has sessions read summary.md only.
+    write_plan(fake, plan(two_units()))
+    findings = [{"title": f"wording {n}", "severity": "low", "detail": "unfixable", "repro": "bash tests/repro_alpha.sh"}
+                for n in range(1, 26)]
+    (fake / "findings-alpha.json").write_text(json.dumps(findings))
+
+    # Act
+    run_ultra("Create two files", repo=repo)
+
+    # Assert
+    summary, run_dir = latest_run()
+    text = (run_dir / "summary.md").read_text()
+    assert len(summary["units"][0]["open_findings"]) == 25
+    assert [n for n in range(1, 26) if f"[low] wording {n}: `" not in text] == []
+
+
+def test_a_unit_that_needs_a_reviewers_test_to_pass_is_not_merged_without_it(repo, fake):
+    # Arrange: the fixer adds uses.txt, and from then on alpha's check needs the reviewer's test file.
+    add_suite(repo)
+    (repo / "tests" / "check_needs.sh").write_text(
+        "#!/bin/sh\ntest -s alpha.txt && { [ ! -e uses.txt ] || [ -e tests/new_1.sh ]; }\n")
+    git(repo, "add", "tests")
+    git(repo, "commit", "-q", "-m", "a check that can come to need a test file")
+    units = [unit("alpha", touches=["alpha.txt"], write="alpha.txt alpha", check="bash tests/check_needs.sh"),
+             two_units()[1]]
+    write_plan(fake, plan(units, goal_check="bash tests/check_beta.sh"))
+    review_writes(fake, "alpha", 1, "new_1.sh", "false", [
+        {"title": "alpha wording", "severity": "low", "detail": "ultra-fake: fix uses.txt yes",
+         "repro": "bash tests/new_1.sh"}])
+
+    # Act
+    rc = run_ultra("Create two files", repo=repo)
+
+    # Assert: the commit that would merge is the one that is checked, and it fails. The branch is as it was.
+    summary, _ = latest_run()
+    alpha = summary["units"][0]
+    assert rc == 1 and summary["integration"]["merged"] == ["beta"] and summary["open"] is None
+    assert alpha["state"] == "failed" and alpha["tests_left_out"] is None
+    assert alpha["reason"] == "check exit 1 after the last review; 1 confirmed finding(s) remain"
+    on_branch = git(repo, "ls-tree", "-r", "--name-only", alpha["branch"]).split()
+    assert "tests/new_1.sh" in on_branch and "uses.txt" in on_branch
+    assert alpha["result_sha"] == git(repo, "rev-parse", alpha["branch"]).strip()
+
+
+def test_open_findings_name_the_commit_that_has_the_last_reviews_test(repo, fake):
+    # Arrange: two fixes clear what they were shown; the review of the second adds a test with a high finding.
+    add_repros(repo, 2)
+    write_plan(fake, plan(two_units()))
+    for nth in (1, 2):
+        (fake / f"findings-alpha-{nth}.json").write_text(json.dumps(fixable(nth, severity="low")))
+    finding = {"title": "data loss", "severity": "high", "detail": "unfixable", "repro": "bash tests/new_9.sh"}
+    review_writes(fake, "alpha", 3, "new_9.sh", "false", [finding])
+
+    # Act
+    rc = run_ultra("Create two files", repo=repo)
+
+    # Assert: the commit given for alpha is its branch's tip, where the finding's command can be run.
+    summary, run_dir = latest_run()
+    [entry] = json.loads((run_dir / "open-findings.json").read_text())["units"]
+    assert rc == 1 and entry["id"] == "alpha" and entry["findings"] == [finding]
+    assert entry["result_sha"] == git(repo, "rev-parse", entry["branch"]).strip()
+    assert "tests/new_9.sh" in git(repo, "ls-tree", "-r", "--name-only", entry["result_sha"]).split()
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_a_test_path_that_now_leads_outside_the_worktree_is_left_alone(repo, tmp_path, committed):
+    # Arrange: a review added tests/new.sh; since then tests/ has become a link to another folder
+    # that has a file of the same name. The fixer that did it may or may not have been committed.
+    (repo / "tests" / "new.sh").write_text("#!/bin/sh\nfalse\n")
+    git(repo, "add", "tests")
+    git(repo, "commit", "-q", "-m", "review tests")
+    git(repo, "checkout", "-q", "-b", "ultra/r-a")
+    elsewhere = tmp_path / "elsewhere"
+    shutil.copytree(repo / "tests", elsewhere)
+    shutil.rmtree(repo / "tests")
+    (repo / "tests").symlink_to(elsewhere)
+    if committed:
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "fix pass 1")
+    run = SimpleNamespace(lock=threading.Lock(),
+                          progress={"units": {"a": {"review": {"carried_tests": ["tests/new.sh"]}}}})
+    row = {"worktree": str(repo), "branch": "ultra/r-a"}
+
+    check = {"id": "a", "check": "bash tests/passes.sh"}
+
+    # Act
+    found = ultra._review_tests(run, "a", repo)
+    if committed:
+        with pytest.raises(ultra.CommitError):
+            ultra._check_without(check, row, ["tests/new.sh"], "", keep=False)
+    else:
+        # What was not committed is not the unit's: the folder is put back before anything is removed.
+        assert ultra._check_without(check, row, ["tests/new.sh"], "", keep=False) == 0
+        assert not (repo / "tests").is_symlink() and (repo / "tests" / "new.sh").is_file()
+
+    # Assert: the other folder's file is neither counted as the unit's nor touched.
+    assert found == [] and (elsewhere / "new.sh").read_text() == "#!/bin/sh\nfalse\n"
+    assert sorted(path.name for path in elsewhere.iterdir()) == sorted(
+        line.rsplit("/", 1)[1] for line in git(repo, "ls-tree", "-r", "--name-only", "main", "tests/").split())
+
+
+def test_the_worktree_of_another_branch_is_never_reset(repo):
+    # Arrange: the row names a branch the folder is not on, and the folder has work in progress.
+    (repo / "shared.txt").write_text("work in progress\n")
+    row = {"worktree": str(repo), "branch": "ultra/r-a"}
+
+    # Act / Assert
+    with pytest.raises(ultra.CommitError):
+        ultra._back_to_commit(row, "")
+    with pytest.raises(ultra.CommitError):
+        ultra._back_to_commit({"worktree": str(repo)}, "")
+    assert (repo / "shared.txt").read_text() == "work in progress\n"
+
+
+def test_an_open_unit_keeps_the_failing_tests_of_its_findings(repo, fake):
+    # Arrange: a high finding whose test the unit's own check runs.
+    add_suite(repo)
+    units = [unit("alpha", touches=["alpha.txt"], write="alpha.txt alpha", check="bash tests/suite.sh"),
+             two_units()[1]]
+    write_plan(fake, plan(units, goal_check="bash tests/check_beta.sh"))
+    finding = {"title": "data loss", "severity": "high", "detail": "unfixable", "repro": "bash tests/new_1.sh"}
+    review_writes(fake, "alpha", 1, "new_1.sh", "false", [finding])
+    (fake / "findings-alpha.json").write_text("[]")
+
+    # Act
+    rc = run_ultra("Create two files", repo=repo)
+
+    # Assert: only the finding's own test fails, so the work is kept, with that test, off the result.
+    summary, _ = latest_run()
+    alpha = summary["units"][0]
+    assert rc == 1 and alpha["state"] == "open" and alpha["open_findings"] == [finding]
+    assert alpha["tests_left_out"] is None and summary["open"]["merged"] == ["alpha"]
+    assert "tests/new_1.sh" in git(repo, "ls-tree", "-r", "--name-only", summary["open"]["branch"]).split()
+    assert "tests/new_1.sh" not in git(repo, "ls-tree", "-r", "--name-only", f"ultra/{summary['run_id']}").split()
+    assert git(repo, "status", "--porcelain") == ""
+
+
+def leave_build_output(fake, unit_id, nth, name):
+    """The unit's nth review also leaves the bytecode of running its new test, as pytest does."""
+    cache = fake / f"review-tests-{unit_id}-{nth}" / "__pycache__"
+    cache.mkdir()
+    (cache / name).write_bytes(b"bytecode")
+    return f"tests/__pycache__/{name}"
+
+
+@pytest.mark.parametrize("severity", ["low", "high"])
+def test_build_output_a_reviewer_left_beside_its_test_does_not_cost_the_unit(repo, fake, severity):
+    # Arrange: the repo ignores nothing. The review adds a failing test that alpha's check runs and
+    # leaves the bytecode of running it. Both fixers change alpha.txt without repairing the finding.
+    add_suite(repo)
+    units = [unit("alpha", touches=["alpha.txt"], write="alpha.txt alpha", fix="alpha.txt changed",
+                  check="bash tests/suite.sh"), two_units()[1]]
+    write_plan(fake, plan(units, goal_check="bash tests/suite_goal.sh"))
+    finding = {"title": "edge case", "severity": severity, "detail": "unfixable", "repro": "bash tests/new_edge.sh"}
+    review_writes(fake, "alpha", 1, "new_edge.sh", "false", [finding])
+    left_behind = leave_build_output(fake, "alpha", 1, "new_edge.cpython-314.pyc")
+
+    # Act
+    rc = run_ultra("Create two files", repo=repo)
+
+    # Assert: the bytecode is not one of the reviewers' tests, and alpha is kept as its findings say.
+    summary, run_dir = latest_run()
+    alpha = summary["units"][0]
+    result = tracked(repo, f"ultra/{summary['run_id']}")
+    state = json.loads((run_dir / "progress.json").read_text())["units"]["alpha"]
+    recorded = [path for review in (*state.get("prior_reviews", []), state["review"])
+                for path in review.get("carried_tests", [])]
+    assert recorded == ["tests/new_edge.sh"]
+    assert rc == 1 and alpha["open_findings"] == [finding], alpha["reason"]
+    assert left_behind not in tracked(repo, alpha["branch"]) and "tests/new_edge.sh" not in result
+    if severity == "low":
+        assert alpha["state"] == "merged" and summary["integration"]["merged"] == ["alpha", "beta"]
+        assert summary["integration"]["goal_check_passed"] and alpha["tests_left_out"]["paths"] == ["tests/new_edge.sh"]
+    else:
+        assert alpha["state"] == "open" and summary["integration"]["merged"] == ["beta"]
+        assert summary["open"]["merged"] == ["alpha"]
+        assert "tests/new_edge.sh" in tracked(repo, summary["open"]["branch"])
+
+
+def test_a_fix_pass_that_changes_nothing_but_build_output_does_not_cost_the_unit(repo, fake):
+    # Arrange: alpha's check leaves bytecode behind in a repo that ignores nothing, and no fixer
+    # changes anything for the low finding.
+    units = [unit("alpha", touches=["alpha.txt"], write="alpha.txt alpha", check="bash tests/check_pyc_alpha.sh"),
+             two_units()[1]]
+    write_plan(fake, plan(units))
+    finding = {"title": "alpha wording", "severity": "low", "detail": "unfixable", "repro": "bash tests/repro_alpha.sh"}
+    (fake / "findings-alpha.json").write_text(json.dumps([finding]))
+
+    # Act
+    rc = run_ultra("Create two files", repo=repo)
+
+    # Assert: a pass with nothing to commit is not a failed commit; alpha merges with the finding listed.
+    summary, _ = latest_run()
+    alpha = summary["units"][0]
+    assert rc == 1 and alpha["state"] == "merged" and alpha["fix_passes"] == 2, alpha["reason"]
+    assert alpha["open_findings"] == [finding] and summary["integration"]["merged"] == ["alpha", "beta"]
+    assert artefacts_in(tracked(repo, f"ultra/{summary['run_id']}")) == []
+
+
+def test_a_check_that_rewrites_the_tests_it_runs_does_not_cost_the_unit(repo, fake):
+    # Arrange: alpha's check appends to every tests/new_*.sh before running it, as a formatter
+    # would. The review adds a failing one with a high finding that no fixer repairs.
+    add_suite(repo)
+    (repo / "tests" / "suite_rewrites.sh").write_text(
+        '#!/bin/sh\nfor t in tests/new_*.sh; do [ -e "$t" ] && echo "# formatted" >> "$t"; done\n' + SUITE + "\n")
+    git(repo, "add", "tests")
+    git(repo, "commit", "-q", "-m", "a check that rewrites the tests it runs")
+    units = [unit("alpha", touches=["alpha.txt"], write="alpha.txt alpha", check="bash tests/suite_rewrites.sh"),
+             two_units()[1]]
+    write_plan(fake, plan(units, goal_check="bash tests/check_beta.sh"))
+    finding = {"title": "data loss", "severity": "high", "detail": "unfixable", "repro": "bash tests/new_1.sh"}
+    review_writes(fake, "alpha", 1, "new_1.sh", "false", [finding])
+    (fake / "findings-alpha.json").write_text("[]")
+
+    # Act
+    rc = run_ultra("Create two files", repo=repo)
+
+    # Assert: the check fails only because of the reviewer's test, so alpha is kept off the result.
+    summary, _ = latest_run()
+    alpha = summary["units"][0]
+    assert rc == 1 and alpha["state"] == "open" and alpha["open_findings"] == [finding], alpha["reason"]
+    assert summary["open"]["merged"] == ["alpha"] and summary["integration"]["merged"] == ["beta"]
+
+
+def test_a_recorded_test_that_git_does_not_track_is_not_one_of_the_units_tests(repo):
+    # Arrange: two paths were recorded at a review; only one of them is on the branch.
+    (repo / "tests" / "new.sh").write_text("#!/bin/sh\nfalse\n")
+    git(repo, "add", "tests")
+    git(repo, "commit", "-q", "-m", "review tests")
+    (repo / "tests" / "__pycache__").mkdir()
+    (repo / "tests" / "__pycache__" / "new.pyc").write_bytes(b"bytecode")
+    (repo / "tests" / "never_committed.sh").write_text("#!/bin/sh\nfalse\n")
+    recorded = ["tests/__pycache__/new.pyc", "tests/never_committed.sh", "tests/new.sh"]
+    run = SimpleNamespace(lock=threading.Lock(), progress={"units": {"a": {"review": {"carried_tests": recorded}}}})
+
+    # Act
+    found = ultra._review_tests(run, "a", repo)
+
+    # Assert: git is asked to take out only what it holds.
+    assert found == ["tests/new.sh"]
+
+
+def test_a_high_finding_left_puts_the_unit_on_the_open_branch_not_in_the_result(repo, fake, monkeypatch):
+    # Arrange: alpha passes its check, but a high finding survives both fix passes.
+    write_plan(fake, plan(two_units(), goal_check="bash tests/check_beta.sh"))
+    finding = {"title": "alpha never fixed", "severity": "high", "detail": "unfixable",
+               "repro": "bash tests/repro_alpha.sh"}
+    (fake / "findings-alpha.json").write_text(json.dumps([finding]))
+    settles = settle_recorder(monkeypatch)
+
+    # Act
+    rc = run_ultra("Create two files", repo=repo)
+
+    # Assert: the result has beta only; alpha waits on its own branch with what is wrong with it.
+    summary, run_dir = latest_run()
+    alpha = summary["units"][0]
+    result, held = f"ultra/{summary['run_id']}", f"ultra/{summary['run_id']}-open"
+    assert rc == 1 and summary["integration"]["goal_check_passed"]
+    assert summary["integration"]["merged"] == ["beta"] and summary["integration"]["unmerged"] == ["alpha"]
+    assert alpha["state"] == "open" and alpha["open_findings"] == [finding]
+    assert "alpha.txt" not in git(repo, "ls-tree", "--name-only", result).split()
+    assert {"alpha.txt", "beta.txt"} <= set(git(repo, "ls-tree", "--name-only", held).split())
+    assert git(repo, "merge-base", "--is-ancestor", result, held) == ""
+    assert summary["open"] == {**summary["open"], "branch": held, "merged": ["alpha"], "unmerged": [],
+                               "goal_check_passed": True, "findings_file": str(run_dir / "open-findings.json")}
+    listed = json.loads((run_dir / "open-findings.json").read_text())
+    assert listed["branch"] == held
+    assert listed["units"] == [{"id": "alpha", "branch": alpha["branch"], "result_sha": alpha["result_sha"],
+                                "on_open_branch": True, "findings": [finding]}]
+    text = (run_dir / "summary.md").read_text()
+    assert f"Open branch: {held}" in text and "INCOMPLETE" in text
+    assert "- alpha (open) [high] alpha never fixed: `bash tests/repro_alpha.sh`" in text
+    assert summary["merge_command"] == f"git merge --no-ff {result}"
+    assert git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip() == "main" and git(repo, "status", "--porcelain") == ""
+    by_decision = {argv[argv.index("--decision") + 1]: argv for argv in settles}
+    assert "--abandoned" in by_decision[alpha["decision_id"]]
+    assert cli.Stats().decision(alpha["decision_id"])["final_score"] == 0
+
+
+def test_an_open_unit_that_conflicts_with_the_result_stays_on_its_own_branch(repo, fake):
+    # Arrange: both units write shared.txt; alpha is left with a high finding, so beta is the result.
+    units = [unit("alpha", touches=["alpha.txt"], write="shared.txt from-alpha", check="bash tests/passes.sh"),
+             unit("beta", touches=["beta.txt"], write="shared.txt from-beta", check="bash tests/passes.sh")]
+    write_plan(fake, plan(units, goal_check="bash tests/passes.sh"))
+    (fake / "findings-alpha.json").write_text(json.dumps([
+        {"title": "alpha never fixed", "severity": "high", "detail": "unfixable", "repro": "bash tests/repro_alpha.sh"}]))
+
+    # Act
+    rc = run_ultra("Create two files", repo=repo)
+
+    # Assert: no model is asked to resolve a conflict on a branch that is not the result.
+    summary, run_dir = latest_run()
+    assert rc == 1 and summary["open"]["merged"] == [] and summary["open"]["unmerged"] == ["alpha"]
+    assert [role for _, role, *_ in calls(fake)].count("merger") == 0
+    assert git(repo, "show", f"{summary['open']['branch']}:shared.txt") == "from-beta\n"
+    [listed] = json.loads((run_dir / "open-findings.json").read_text())["units"]
+    assert listed["on_open_branch"] is False and listed["branch"] == summary["units"][0]["branch"]
+    assert "Not on it, because they did not merge there: alpha." in (run_dir / "summary.md").read_text()
+
+
+def test_a_low_finding_cannot_displace_a_clean_unit_on_conflict(repo, fake):
+    # Arrange: alpha comes first in the plan, but only beta is clear of findings.
+    units = [unit("alpha", touches=["alpha.txt"], write="shared.txt from-alpha", check="bash tests/passes.sh"),
+             unit("beta", touches=["beta.txt"], write="shared.txt from-beta", check="bash tests/passes.sh")]
+    write_plan(fake, plan(units, goal_check="bash tests/passes.sh"))
+    finding = {"title": "alpha wording", "severity": "low", "detail": "unfixable", "repro": "bash tests/repro_alpha.sh"}
+    (fake / "findings-alpha.json").write_text(json.dumps([finding]))
+
+    # Act
+    rc = run_ultra("Create two files", repo=repo)
+
+    # Assert
+    summary, run_dir = latest_run()
+    result = summary["integration"]
+    assert rc == 1 and result["goal_check_passed"]
+    assert result["merged"] == ["beta"] and result["unmerged"] == ["alpha"]
+    assert git(repo, "show", f"{result['branch']}:shared.txt") == "from-beta\n"
+    report = (run_dir / "summary.md").read_text()
+    assert "conflict: merge conflict" in report and "alpha (conflict) [low] alpha wording" in report
 
 
 def test_conflicting_units_are_marked_conflict(repo, fake):
@@ -529,6 +1360,16 @@ def test_plan_only_writes_nothing_to_the_repo(repo, fake, capsys):
     assert git(repo, "branch", "--list") == branches_before and git(repo, "status", "--porcelain") == ""
     assert git(repo, "worktree", "list").count("\n") == 1
     assert json.loads((run_dir / "progress.json").read_text())["state"] == "planned"
+
+
+def test_run_records_the_claude_code_session_that_started_it(repo, fake):
+    # Arrange
+    write_plan(fake, plan(two_units()))
+    # Act
+    rc = run_ultra("Create two files", repo=str(repo), host="claude", plan_only=True, session="sess-a")
+    # Assert: ultra-watch shows a run only in the window whose session this is
+    [run_dir] = list((state_dir() / "ultra").glob("*"))
+    assert rc == 0 and json.loads((run_dir / "progress.json").read_text())["session"] == "sess-a"
 
 
 def test_plan_only_json_prints_the_plan(repo, fake, capsys):
@@ -786,6 +1627,52 @@ def test_carried_review_tests_skip_links_and_only_land_on_the_unit_branch(repo, 
     assert git(repo, "status", "--porcelain") == ""
 
 
+def test_a_commit_of_nothing_but_build_output_is_no_commit_and_no_error(repo, tmp_path):
+    # Arrange: a worktree where a check left bytecode and a cache behind, and the repo ignores nothing.
+    worktree = tmp_path / "unit"
+    base = git(repo, "rev-parse", "HEAD").strip()
+    git(repo, "worktree", "add", "-b", "ultra/x", str(worktree), base)
+    (worktree / "tests" / "__pycache__").mkdir()
+    (worktree / "tests" / "__pycache__" / "x.pyc").write_bytes(b"bytecode")
+    (worktree / ".pytest_cache").mkdir()
+    (worktree / ".pytest_cache" / "v").write_text("cache\n")
+    # Act
+    committed = ultra._commit_if_changed(worktree, "fix pass", branch="ultra/x", base_sha=base)
+    # Assert: nothing was there to keep, so nothing was committed and nothing failed.
+    assert committed is False and git(worktree, "rev-parse", "HEAD").strip() == base
+    (worktree / "new.txt").write_text("kept\n")
+    assert ultra._commit_if_changed(worktree, "fix pass", branch="ultra/x", base_sha=base) is True
+    assert tracked(worktree, "HEAD").count("new.txt") == 1 and artefacts_in(tracked(worktree, "HEAD")) == []
+    # A real change that git refuses to commit is still an error, never "nothing to keep".
+    hook = repo / ".git" / "hooks" / "pre-commit"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text("#!/bin/sh\nexit 1\n")
+    hook.chmod(0o755)
+    (worktree / "new.txt").write_text("refused\n")
+    with pytest.raises(ultra.CommitError, match="git commit failed"):
+        ultra._commit_if_changed(worktree, "fix pass", branch="ultra/x", base_sha=base)
+
+
+@pytest.mark.parametrize("with_test", [True, False])
+def test_carried_review_tests_leave_build_output_behind(repo, tmp_path, with_test):
+    # Arrange: the reviewer ran the tests, so bytecode sits beside them; sometimes it wrote a test too.
+    base = git(repo, "rev-parse", "HEAD").strip()
+    review_wt, unit_wt = tmp_path / "review", tmp_path / "unit"
+    git(repo, "worktree", "add", "--detach", str(review_wt), base)
+    git(repo, "worktree", "add", "-b", "unit-x", str(unit_wt), base)
+    (review_wt / "tests" / "__pycache__").mkdir()
+    (review_wt / "tests" / "__pycache__" / "test_real.cpython-314.pyc").write_bytes(b"bytecode")
+    if with_test:
+        (review_wt / "tests" / "test_real.sh").write_text("true\n")
+    # Act
+    carried = ultra._carry_review_tests(review_wt, unit_wt, "x", branch="unit-x")
+    # Assert: only the test travelled, and the branch holds exactly what is recorded.
+    assert carried == (["tests/test_real.sh"] if with_test else [])
+    assert not (unit_wt / "tests" / "__pycache__").exists()
+    added = git(unit_wt, "diff", "--name-only", base, "unit-x").split()
+    assert added == carried and git(unit_wt, "status", "--porcelain") == ""
+
+
 def test_settle_weight_must_be_a_share():
     assert cli._weight_arg("0.5") == 0.5 and cli._weight_arg("1") == 1.0
     for bad in ("0", "1.5", "-1", "x"):
@@ -842,6 +1729,81 @@ def test_artefacts_a_worker_committed_itself_do_not_block_the_merge(repo, fake):
     assert any("artefact conflict(s) dropped" in note for note in summary["notes"])
     assert "merger" not in [role for _, role, _, _ in calls(fake)]
     assert git(repo, "status", "--porcelain") == ""
+
+
+@pytest.mark.parametrize("builds", [True, False])
+def test_build_output_left_after_a_workers_own_commit_is_not_a_failed_commit(repo, fake, builds):
+    # Arrange: alpha's worker commits alpha.txt by name, or finds that nothing needs changing.
+    # Either way alpha's check then leaves bytecode behind in a repo that ignores nothing.
+    (repo / "tests" / "check_leaves_pyc.sh").write_text(
+        "#!/bin/sh\nmkdir -p tests/__pycache__ && printf x > tests/__pycache__/x.pyc\n")
+    git(repo, "add", "tests")
+    git(repo, "commit", "-q", "-m", "a check that leaves bytecode")
+    alpha = unit("alpha", touches=["alpha.txt"], write="alpha.txt alpha" if builds else None,
+                 check="bash tests/check_leaves_pyc.sh")
+    if builds:
+        alpha["task"] += " ultra-fake: selfcommit tests/passes.sh"
+    write_plan(fake, plan([alpha, two_units()[1]], goal_check="bash tests/check_beta.sh"))
+    for name in ("fake-anthropic", "fake-openai"):
+        script = fake / name
+        script.write_text(script.read_text().replace("git add -A && git commit", "git add alpha.txt && git commit"))
+    # Act
+    rc = run_ultra("Two files", repo=str(repo), host="claude")
+    # Assert: what the worker committed is the result, and build output alone is no change at all.
+    summary, run_dir = latest_run()
+    alpha = summary["units"][0]
+    assert rc == 0 and (alpha["state"], alpha["reason"]) == ("merged" if builds else "no-change", None), \
+        (run_dir / "summary.md").read_text()
+    assert summary["integration"]["merged"] == (["alpha", "beta"] if builds else ["beta"])
+    assert artefacts_in(tracked(repo, f"ultra/{summary['run_id']}")) == []
+    assert ("alpha.txt" in tracked(repo, f"ultra/{summary['run_id']}")) is builds
+
+
+@pytest.mark.parametrize("self_commit", [False, True])
+def test_a_tracked_file_that_is_never_staged_fails_the_unit(repo, fake, self_commit):
+    # Arrange: the worker leaves a tracked fixture unstaged, optionally committing another file.
+    fixture = repo / "vendor" / "node_modules" / "fixture.js"
+    fixture.parent.mkdir(parents=True)
+    fixture.write_text("old\n")
+    (repo / "tests" / "check_fixture.sh").write_text("#!/bin/sh\ngrep -q changed vendor/node_modules/fixture.js\n")
+    git(repo, "add", "-f", "vendor", "tests")
+    git(repo, "commit", "-q", "-m", "a fixture that is tracked")
+    alpha = unit("alpha", touches=["vendor/node_modules/fixture.js"], write="vendor/node_modules/fixture.js changed",
+                 check="bash tests/check_fixture.sh")
+    if self_commit:
+        alpha["task"] += " ultra-fake: write alpha.txt alpha ultra-fake: selfcommit tests/passes.sh"
+        for name in ("fake-anthropic", "fake-openai"):
+            script = fake / name
+            script.write_text(script.read_text().replace("git add -A && git commit", "git add alpha.txt && git commit"))
+    write_plan(fake, plan([alpha, two_units()[1]], goal_check="bash tests/check_beta.sh"))
+    # Act
+    rc = run_ultra("Two files", repo=str(repo), host="claude")
+    # Assert: the change is not in the result, and the run says so.
+    summary, run_dir = latest_run()
+    alpha = summary["units"][0]
+    if self_commit:
+        assert git(repo, "show", f"{alpha['branch']}:alpha.txt") == "alpha\n"
+    assert rc == 1 and alpha["state"] == "failed", (run_dir / "summary.md").read_text()
+    assert "vendor/node_modules/fixture.js" in alpha["reason"]
+    assert summary["integration"]["merged"] == ["beta"]
+
+
+def test_a_check_that_rewrites_a_tracked_build_file_does_not_fail_the_work_beside_it(repo, fake):
+    # Arrange: the repo tracks a file its own check writes again on every run.
+    built = repo / "app.egg-info" / "SOURCES.txt"
+    built.parent.mkdir()
+    built.write_text("old\n")
+    (repo / "tests" / "check_built.sh").write_text("#!/bin/sh\ndate +%s%N > app.egg-info/SOURCES.txt\ngrep -q done alpha.txt\n")
+    git(repo, "add", "-f", "app.egg-info", "tests")
+    git(repo, "commit", "-q", "-m", "a build file that is tracked")
+    alpha = unit("alpha", touches=["alpha.txt"], write="alpha.txt done", check="bash tests/check_built.sh")
+    write_plan(fake, plan([alpha, two_units()[1]], goal_check="bash tests/check_beta.sh"))
+    # Act
+    rc = run_ultra("Two files", repo=str(repo), host="claude")
+    # Assert: the unit's own work is merged; the build file stays as the repo has it.
+    summary, run_dir = latest_run()
+    assert rc == 0 and summary["integration"]["merged"] == ["alpha", "beta"], (run_dir / "summary.md").read_text()
+    assert git(repo, "show", f"{summary['integration']['branch']}:app.egg-info/SOURCES.txt") == "old\n"
 
 
 def test_real_conflict_gets_one_integrator_pass(repo, fake):

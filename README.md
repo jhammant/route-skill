@@ -478,24 +478,46 @@ route ultra "Add rate limiting to src/api/, stdlib only. Goal check: pytest -q t
    quota: Fable, Opus, the second Claude account, Codex, and your own account
    when it has headroom. Arms below rank 2 join only with `--allow-lower-models`
    and only when nothing better has quota.
-   If the worker and check both succeed but the branch is still at the base
-   commit, Ultra reports `no-change`. This also applies to a replacement
-   worker after a usage cap. There is nothing to review or merge, and the
-   result leaves the model's score unchanged.
+   If nothing is left to commit but a tracked file still differs, the unit
+   fails, even if the worker committed other files. If the worker and check
+   both succeed and the branch is still at the base commit, Ultra reports
+   `no-change`. This also applies to a replacement worker after a usage cap.
+   There is nothing to review or merge, and the result leaves the model's
+   score unchanged.
 3. Another model reviews each non-trivial unit, preferably from a different
    family. If no reviewer can return a valid review, the unit stays out of
    the merge. A failed unit check or a bug Ultra can reproduce triggers a fix.
-   Each unit gets up to two fix passes in total. Once the check and the
-   commands that exposed the bugs all pass, a reviewer checks the repaired
-   code again, even for a small change. Up to
-   `--max-parallel` units (default 6) can go through this process at once,
-   subject to each arm's `parallel_limit`.
+   Each unit gets two fix passes. Once the check and the commands that
+   exposed the bugs all pass, a reviewer checks the repaired code again, even
+   for a small change. A unit earns a third and a fourth pass only while its
+   check passes and each pass leaves fewer confirmed bugs than the one
+   before. Up to `--max-parallel` units (default 6) can go through this
+   process at once, subject to each arm's `parallel_limit`.
 4. Cleared branches merge onto `ultra/<run-id>` (build artefacts are never
    staged; a real conflict gets the integrator one pass) and the goal check
-   runs there. Merges follow plan order regardless of when reviews finish.
+   runs there. Units without open findings go first, each group in plan
+   order, regardless of when reviews finish. The report stays in plan order.
+   Work that passes its check is kept even when findings are left after the
+   last pass. The check is run again on the commit the unit would be kept
+   at; anything a fixer left uncommitted (one stopped by a usage cap, say)
+   is discarded first. A unit with only low findings left merges, and
+   `summary.md` and `summary.json` list them. It merges without the tests
+   the reviewers added to it: some of them fail while the findings are
+   open, and one failing test in the result fails the goal check for every
+   unit. Its check has to pass on that commit, and `summary.md` gives the
+   command that gets the tests back. A unit with a medium or high finding
+   left stays out of the result and goes onto `ultra/<run-id>-open`, tests
+   included; for it a failure caused only by the reviewers' tests does not
+   count. That branch starts from the result, and
+   `open-findings.json` in the run directory lists what is left on each
+   unit, with the command that shows it. No model is asked to settle a
+   conflict on that branch.
 5. The router awards credit to merged units only after the goal check passes.
    If the final check fails or cannot run, every unit gets zero credit, even
-   if its branch merged. `summary.md` lists the branch, unit results, confirmed
+   if its branch merged. A unit merged with findings left is graded as a
+   partial result: its real number of fix passes and half the score a clean
+   merge after that many would earn, never as merged or accepted.
+   `summary.md` lists the branch, unit results, confirmed
    bugs and quota spent per pool. It includes a merge command when there are
    changes to take.
 
@@ -504,8 +526,9 @@ without a shell, and only test runners are allowed in them. `--plan-only`
 shows the plan, `--context digest` hands the workers this conversation, and
 `route ultra status` and `route ultra cancel <run-id>` watch and stop a run.
 Each run's state lives in `ROUTE_STATE_DIR/ultra/<run-id>/`. Exit 0 means the
-goal check passed and every unit merged or reported `no-change`. Exit 1 means
-a unit failed, was held or conflicted, or the goal check failed. Exit 2 means
+goal check passed, every unit merged or reported `no-change`, and no confirmed
+finding is left open. Exit 1 means a unit failed, was held or conflicted, a
+finding is still open, or the goal check failed. Exit 2 means
 Ultra could not plan or no usable model had quota. `ultra` is the same command.
 Pin planning and building to chosen pools with `--pool ARM`
 (repeatable, e.g. `--pool claude-work`). Reviewers can use other eligible pools. For
@@ -901,8 +924,17 @@ workflow is shown:
   and when the run ends. A failed check is told as soon as it fails, not when
   the rest of the swarm finishes.
 
-It reads `ultra-progress --json` every 4 s while a run is live and every 20 s
-otherwise. It also checks that the run's `route` process is still running, as
+A window shows only the runs its own Claude Code session started: the status
+line, toasts and pane stay quiet in every other window. `route ultra` records
+the session that started a run, and `ultra-progress --session <id>` picks that
+session's latest run, for build, `--team` and `--research` runs alike.
+`/ultra-watch all` shows other windows' runs in one window too, and
+`/ultra-watch mine` goes back. A window that cannot read its own session id
+shows no run until you choose `/ultra-watch all`.
+
+It reads `ultra-progress --json` every 4 s while a run is live. With no run it
+looks every 20 s, and starts `ultra-progress` only when route's runs folder has
+changed since the last look. It also checks that the run's `route` process is still running, as
 `route ultra status` does. If the process is gone (it was killed, crashed, or
 the machine restarted), the run shows as `stopped while <state>`, you get one
 toast, polling drops to every 20 s, and the entry leaves the status line 15
@@ -1224,6 +1256,25 @@ pip install "route-skill @ git+https://github.com/jhammant/route-skill"
 Optional integrations, all fail-open: `quotamax` (quota), `taskgauge` via `node`
 (complexity), `local-llm` (shape tiebreak). Without them, built-in fallbacks keep
 the tool standalone.
+
+From a checkout, one script installs the `route` command with
+[pipx](https://pipx.pypa.io) and links the four Claude Code skills (`/route`,
+`/auto`, `/ultra`, `/ultra-progress`) and `ultra-progress` to that checkout,
+so the command and the instructions sessions read come from the same place:
+
+```sh
+scripts/switch-install.sh --dry-run   # list what would change; change nothing
+scripts/switch-install.sh             # switch; run it again after pulling
+scripts/switch-install.sh --undo      # put back what the last switch replaced
+```
+
+It refuses while a `route ultra` run is going (`--force` goes ahead anyway;
+this holds for `--undo` too) and never replaces a skill folder that is not a
+link. If a link cannot be made or pipx fails, the links are put back, so the
+command and the skills still come from one place; `--undo` reinstalls the
+command first and moves no link if that fails. The daily roster job
+(`scripts/roster-job.py`) sends one notice when an installed skill stops
+matching the checkout the command was installed from.
 
 ## Usage
 

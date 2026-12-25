@@ -1577,7 +1577,7 @@ def run_team(question: str, *, layout: str | None = None, urls: tuple[str, ...] 
         if problems:
             print(f"route ultra --team: layout {layout} is invalid: " + "; ".join(problems), file=sys.stderr)
             return 2
-    run = ultra.Run(ultra.new_run_id(question), question, repo_path or Path.cwd(), "", host)
+    run = ultra.Run(ultra.new_run_id(question), question, repo_path or Path.cwd(), "", host, session)
     run.progress["mode"] = "team"
     run.progress["layout"] = chosen.name if chosen else None
     try:

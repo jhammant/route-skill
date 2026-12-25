@@ -74,6 +74,8 @@ export type UltraPhase = {
 
 export type UltraModel = {
   run: string
+  /** The Claude Code session that started the run; missing or null when route did not record one. */
+  session?: string | null
   state: string
   step: string
   finished: boolean

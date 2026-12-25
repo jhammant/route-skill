@@ -5,7 +5,8 @@ from route import ultra as u
 
 def test_failed_commit_cannot_be_reported_as_fixed():
     def git(cwd, *args):
-        return NS(returncode=1 if args[0] == 'commit' else 0,
+        # The fix is staged (so `git diff --cached --quiet` exits 1) and git then rejects the commit.
+        return NS(returncode=1 if args[0] == 'commit' or args[:2] == ('diff', '--cached') else 0,
                   stdout=' M src/fixed.py\n' if args[0] == 'status' else '',
                   stderr='commit rejected' if args[0] == 'commit' else '')
 

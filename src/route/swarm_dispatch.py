@@ -441,6 +441,12 @@ def has_result_commit(worktree: Path, base_sha: str) -> bool:
     return head.stdout.strip() != base_sha
 
 
+def never_committed(worktree: Path) -> str | None:
+    """Why a tree with nothing to commit still holds work: a file git tracks changed where nothing is ever staged."""
+    changed = _git(worktree, "diff", "--name-only").stdout.strip()
+    return f"changed, tracked, but never committed: {changed.splitlines()[0]}" if changed else None
+
+
 def worker_state(agent_rc: int, check_rc: int, committed: bool, commit_error: str | None = None) -> str:
     """Only a successful worker and check can establish that no change was needed."""
     if agent_rc != 0 or check_rc != 0 or commit_error:
@@ -531,13 +537,20 @@ def _run_unit(a: Assignment, manifest: dict, directory: Path, args: argparse.Nam
                 commit_error = "git status failed"
             elif status.stdout.strip():
                 added = _git(worktree, *stage_argv())
-                commit = (_git(worktree, "commit", "-m", f"swarm({identity}): {a.arm} result")
-                          if added.returncode == 0 else added)
-                committed = commit.returncode == 0
-                if not committed:
-                    commit_error = f"git commit failed (exit {commit.returncode}); see log"
-                    with log.open("a", encoding="utf-8") as output:
-                        output.write(commit.stdout + commit.stderr)
+                if added.returncode == 0 and _git(worktree, "diff", "--cached", "--quiet").returncode == 0:
+                    # Only build artefacts changed, and they are never staged: as with a clean tree, the
+                    # result is whatever the worker committed itself. A changed file that git tracks is
+                    # work that would go missing, with or without such a commit.
+                    committed = has_result_commit(worktree, base_sha)
+                    commit_error = never_committed(worktree)
+                else:
+                    commit = (_git(worktree, "commit", "-m", f"swarm({identity}): {a.arm} result")
+                              if added.returncode == 0 else added)
+                    committed = commit.returncode == 0
+                    if not committed:
+                        commit_error = f"git commit failed (exit {commit.returncode}); see log"
+                        with log.open("a", encoding="utf-8") as output:
+                            output.write(commit.stdout + commit.stderr)
             else:
                 committed = has_result_commit(worktree, base_sha)
         except subprocess.CalledProcessError:
